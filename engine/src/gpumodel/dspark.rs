@@ -130,9 +130,11 @@ pub(super) struct Dspark {
     /// LUMA_DSPARK_COUNTS: the file, the picks it had at load, those since (u32 [stage][EXPERTS]), the calls
     counts: Option<(std::path::PathBuf, Vec<u64>, Buf)>,
     calls: usize,
-    /// the stream mixes' branch on the aux stream
+    /// the stream mixes' and shared-expert branches on the aux stream
     fork: crate::gpu::Event,
     join: crate::gpu::Event,
+    fork2: crate::gpu::Event,
+    join2: crate::gpu::Event,
     /// [GUESSES][token, probability], then a row of `markov`, `ds_below`'s sums (`BELOW`) and a row of `x` on their way
     host: crate::gpu::HostBuf,
     host_dev: u64,
@@ -182,14 +184,14 @@ impl Dspark {
     /// `noise`: the embedding of the token that stands for one to be guessed. None: this GPU has no FP4 tensor cores
     pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Option<Dspark>> {
         let mut k = HashMap::new();
-        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_gate_up", "ds_glu", "ds_down", "ds_pick_blocks", "ds_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
+        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_route_plan", "ds_gate_up", "ds_gate_up_dedup", "ds_glu", "ds_down", "ds_down_dedup", "ds_down_add", "ds_pick_blocks", "ds_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
             let Some(f) = g.kernel_120a(n)? else { return Ok(None) };
             k.insert(n, f);
         }
-        for n in ["ds_gemv", "ds_gate_up", "ds_down"] {
+        for n in ["ds_gemv", "ds_gate_up", "ds_gate_up_dedup", "ds_down", "ds_down_dedup"] {
             g.set_smem(k[n], 2 * ROWS * (15360 / 8 + 15360 / 128) * 4)?;
         }
-        for n in ["hc_bcast", "hc_pre_rms_rows", "hc_part", "hc_reduce_finish", "ablate_post_pre_norm_rows"] {
+        for n in ["hc_bcast", "hc_pre_rms_rows", "hc_part", "hc_reduce_finish", "ablate_post_pre_norm_rows", "ablate_tail_cl"] {
             k.insert(n, g.kernel(n)?);
         }
         let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).map_err(|e| anyhow::anyhow!("LUMA_DSPARK {}: {e}", dir.display()))?)?;
@@ -312,7 +314,7 @@ impl Dspark {
             y: fz(ROWS * v.max(O_RANK).max(8 * inter))?,
             qkv: fz(ROWS * (Q_RANK + HD))?,
             qs: fz(ROWS * HEADS * HD)?,
-            sel: fz(ROWS * 3)?,
+            sel: fz(ROWS * 3 + 32)?,
             wts: fz(ROWS * 3)?,
             pick: fz(4 * v.div_ceil(PICKS) + 4)?,
             val: fz(v)?,
@@ -320,6 +322,8 @@ impl Dspark {
             calls: 0,
             fork: g.event()?,
             join: g.event()?,
+            fork2: g.event()?,
+            join2: g.event()?,
             host,
             host_dev,
             #[cfg(test)]
@@ -349,6 +353,20 @@ impl Dspark {
             return Ok(());
         }
         g.launch(self.k[name], grid, block, smem, args)
+    }
+
+    fn go_cl(&self, g: &Gpu, name: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg], cluster: u32) -> Result<()> {
+        #[cfg(test)]
+        if let Some(p) = self.prof.borrow_mut().as_mut() {
+            g.sync()?;
+            let t0 = std::time::Instant::now();
+            g.launch_cluster(self.k[name], grid, block, smem, args, cluster)?;
+            g.sync()?;
+            let e = p.entry((name, grid)).or_insert((0f64, 0usize));
+            (e.0, e.1) = (e.0 + t0.elapsed().as_secs_f64() * 1e6, e.1 + 1);
+            return Ok(());
+        }
+        g.launch_cluster(self.k[name], grid, block, smem, args, cluster)
     }
 
     /// The tokens it can guess become those of `text` and, for the rows left, the most frequent ones
@@ -506,8 +524,11 @@ impl Dspark {
     }
 
     /// h takes a sublayer's output `a`; x: the next one's normed input
-    fn post(&self, g: &Gpu, a: &Buf, mix: u64, norm: &Buf, t: usize) -> Result<()> {
+    fn post(&self, g: &Gpu, a: &Buf, mix: u64, norm: &Buf, t: usize, fast: bool) -> Result<()> {
         g.wait(self.join, false)?;
+        if fast && self.d <= 5120 {
+            return self.go_cl(g, "ablate_tail_cl", (8 * t as u32, 1, 1), 128, 0, &[Arg::P(self.h.ptr), Arg::P(a.ptr), Arg::P(0), Arg::P(mix), Arg::P(norm.ptr), Arg::P(self.x.ptr), Arg::P(0), i(self.d), Arg::F(self.eps)], 8);
+        }
         self.go(g, "ablate_post_pre_norm_rows", (t as u32, 1, 1), 1024, 0, &[Arg::P(self.h.ptr), Arg::P(a.ptr), Arg::P(0), Arg::P(mix), Arg::P(norm.ptr), Arg::P(self.x.ptr), Arg::P(self.hx.ptr), i(self.d), Arg::F(self.eps)])
     }
 
@@ -562,40 +583,109 @@ impl Dspark {
         self.go(g, "hc_pre_rms_rows", (tu, 1, 1), 1024, 0, &[Arg::P(self.h.ptr), Arg::P(self.mix0.ptr), Arg::P(self.attn_norm.ptr), Arg::P(self.x.ptr), i(d), Arg::F(self.eps)])?;
         let (mix_a, mix_f) = (self.mix.ptr, self.mix.ptr + (ROWS * 24 * 4) as u64);
         let (q, s) = (self.q.ptr, self.s.ptr);
+        static FAST_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_DSPARK_FAST").is_ok_and(|v| v == "0"));
+        let fast = *FAST_ON && self.d <= 5120 && 3 * 2 * self.inter >= t * EXPERTS && 3 * t * self.d <= self.y.bytes / 4;
         for (z, l) in self.stages.iter().enumerate() {
             let ring = self.rings.ptr + (z * RING * HD * 2) as u64;
             self.mixes(g, &l.hc_attn, mix_a, t)?;
             self.slices(g, self.x.ptr, d, d, t)?;
             self.gemv(g, &l.qkv, q, s, self.qkv.ptr, t, d, Q_RANK + HD)?;
-            self.go(g, "ds_kv", (tu, 1, 1), HD as u32, 0, &[at(&self.qkv, Q_RANK * 4), i(Q_RANK + HD), at(&self.kv_norm, z * HD * 4), Arg::P(ring), i(RING), i(pos), Arg::F(self.eps)])?;
-            self.norm_slices(g, self.qkv.ptr, Q_RANK + HD, Q_RANK, &l.q_norm, t)?;
-            self.gemv(g, &l.wq_b, q, s, self.qs.ptr, t, Q_RANK, HEADS * HD)?;
+            if fast {
+                g.record(self.fork2, false)?;
+                g.wait_aux(self.fork2)?;
+                g.set_aux(true);
+                let r = self.go(g, "ds_kv", (tu, 1, 1), HD as u32, 0, &[at(&self.qkv, Q_RANK * 4), i(Q_RANK + HD), at(&self.kv_norm, z * HD * 4), Arg::P(ring), i(RING), i(pos), Arg::F(self.eps)]);
+                g.set_aux(false);
+                r?;
+                g.record_aux(self.join2)?;
+                self.norm_slices(g, self.qkv.ptr, Q_RANK + HD, Q_RANK, &l.q_norm, t)?;
+                self.gemv(g, &l.wq_b, q, s, self.qs.ptr, t, Q_RANK, HEADS * HD)?;
+                g.wait(self.join2, false)?;
+            } else {
+                self.go(g, "ds_kv", (tu, 1, 1), HD as u32, 0, &[at(&self.qkv, Q_RANK * 4), i(Q_RANK + HD), at(&self.kv_norm, z * HD * 4), Arg::P(ring), i(RING), i(pos), Arg::F(self.eps)])?;
+                self.norm_slices(g, self.qkv.ptr, Q_RANK + HD, Q_RANK, &l.q_norm, t)?;
+                self.gemv(g, &l.wq_b, q, s, self.qs.ptr, t, Q_RANK, HEADS * HD)?;
+            }
             self.go(g, "ds_attn", (tu, HEADS as u32, 1), HD as u32, 0, &[Arg::P(self.qs.ptr), Arg::P(ring), Arg::P(l.sink.ptr), Arg::P(q), Arg::P(s), i(RING), i(pos), i(self.base), i(t)])?;
             self.gemv(g, &l.wo_a, q, s, self.y.ptr, t, HEADS * HD, O_RANK)?;
             self.slices(g, self.y.ptr, O_RANK, O_RANK, t)?;
             self.gemv(g, &l.wo_b, q, s, self.a.ptr, t, O_RANK, d)?;
-            self.post(g, &self.a, mix_a, &l.ffn_norm, t)?;
-            self.mixes(g, &l.hc_ffn, mix_f, t)?;
-            self.slices(g, self.x.ptr, d, d, t)?;
-            self.go(g, "ds_gate", (EXPERTS as u32, tu, 1), 256, 0, &[Arg::P(l.gate.ptr), Arg::P(self.x.ptr), Arg::P(self.y.ptr), i(EXPERTS), i(d)])?;
-            let count = self.counts.as_ref().map_or(Arg::P(0), |c| at(&c.2, z * EXPERTS * 4));
-            self.go(g, "ds_route", (tu, 1, 1), 128, 0, &[Arg::P(self.y.ptr), Arg::P(l.bias.ptr), Arg::P(l.slot.ptr), Arg::P(self.sel.ptr), Arg::P(self.wts.ptr), count, i(EXPERTS), Arg::F(self.route_scale)])?;
-            // gate and up rows [t][3 picks, the shared expert][2 inter]
+            self.post(g, &self.a, mix_a, &l.ffn_norm, t, fast)?;
             let (rows, inter) = (2 * self.inter, self.inter);
-            self.go(g, "ds_gate_up", (rows.div_ceil(16) as u32, tu, 3), 256, (2 * (d / 8 + d / 128) * 4) as u32, &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d)])?;
-            self.gemv(g, &l.sh_gu, q, s, self.y.ptr + (3 * rows * 4) as u64, t, d, 4 * rows)?;
-            self.go(g, "ds_glu", ((inter as u32).div_ceil(256), tu, 4), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.wts.ptr), Arg::P(q), Arg::P(s), i(inter), Arg::F(self.limit), i(t)])?;
+            let count = self.counts.as_ref().map_or(Arg::P(0), |c| at(&c.2, z * EXPERTS * 4));
             let sh = t * 3 * 2;
-            self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32) as u64, self.a.ptr, t, inter, d)?;
-            self.go(g, "ds_down", (d.div_ceil(16) as u32, tu, 1), 256, (6 * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.a.ptr), i(d), i(inter)])?;
-            self.post(g, &self.a, mix_f, &l.next_norm, t)?;
+            if fast {
+                self.slices(g, self.x.ptr, d, d, t)?;
+                g.record(self.fork, false)?;
+                g.wait_aux(self.fork)?;
+                g.set_aux(true);
+                let r = (|| -> Result<()> {
+                    self.gemv(g, &l.sh_gu, q, s, self.y.ptr + (3 * rows * 4) as u64, t, d, 4 * rows)?;
+                    g.record_aux(self.join2)?;
+                    self.mixes_on(g, &l.hc_ffn, mix_f, t)
+                })();
+                g.set_aux(false);
+                r?;
+                g.record_aux(self.join)?;
+                self.go(g, "ds_gate", (EXPERTS as u32, tu, 1), 256, 0, &[Arg::P(l.gate.ptr), Arg::P(self.x.ptr), Arg::P(self.y.ptr), i(EXPERTS), i(d)])?;
+                self.go(g, "ds_route_plan", (1, 1, 1), 128 * tu, 0, &[Arg::P(self.y.ptr), Arg::P(l.bias.ptr), Arg::P(l.slot.ptr), Arg::P(self.sel.ptr), Arg::P(self.wts.ptr), count, i(EXPERTS), i(t), Arg::F(self.route_scale)])?;
+                self.go(g, "ds_gate_up_dedup", (rows.div_ceil(16) as u32, 3 * tu, 1), 256, (2 * t * (d / 8 + d / 128) * 4) as u32, &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d), i(t)])?;
+                g.wait(self.join2, false)?;
+                self.go(g, "ds_glu", ((inter as u32).div_ceil(256), tu, 4), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.wts.ptr), Arg::P(q), Arg::P(s), i(inter), Arg::F(self.limit), i(t)])?;
+                g.record(self.fork2, false)?;
+                g.wait_aux(self.fork2)?;
+                g.set_aux(true);
+                let r = self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32) as u64, self.a.ptr, t, inter, d);
+                g.set_aux(false);
+                r?;
+                g.record_aux(self.join2)?;
+                self.go(g, "ds_down_dedup", (d.div_ceil(16) as u32, 3 * tu, 1), 256, (2 * t * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(d), i(inter), i(t)])?;
+                g.wait(self.join2, false)?;
+                self.go(g, "ds_down_add", (d.div_ceil(256) as u32, tu, 1), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.a.ptr), i(d)])?;
+            } else {
+                self.mixes(g, &l.hc_ffn, mix_f, t)?;
+                self.slices(g, self.x.ptr, d, d, t)?;
+                self.go(g, "ds_gate", (EXPERTS as u32, tu, 1), 256, 0, &[Arg::P(l.gate.ptr), Arg::P(self.x.ptr), Arg::P(self.y.ptr), i(EXPERTS), i(d)])?;
+                self.go(g, "ds_route", (tu, 1, 1), 128, 0, &[Arg::P(self.y.ptr), Arg::P(l.bias.ptr), Arg::P(l.slot.ptr), Arg::P(self.sel.ptr), Arg::P(self.wts.ptr), count, i(EXPERTS), Arg::F(self.route_scale)])?;
+                // gate and up rows [t][3 picks, the shared expert][2 inter]
+                self.go(g, "ds_gate_up", (rows.div_ceil(16) as u32, tu, 3), 256, (2 * (d / 8 + d / 128) * 4) as u32, &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d)])?;
+                self.gemv(g, &l.sh_gu, q, s, self.y.ptr + (3 * rows * 4) as u64, t, d, 4 * rows)?;
+                self.go(g, "ds_glu", ((inter as u32).div_ceil(256), tu, 4), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.wts.ptr), Arg::P(q), Arg::P(s), i(inter), Arg::F(self.limit), i(t)])?;
+                self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32) as u64, self.a.ptr, t, inter, d)?;
+                self.go(g, "ds_down", (d.div_ceil(16) as u32, tu, 1), 256, (6 * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.a.ptr), i(d), i(inter)])?;
+            }
+            self.post(g, &self.a, mix_f, &l.next_norm, t, fast)?;
         }
         self.slices(g, self.x.ptr, d, d, t)?;
         self.gemv(g, &self.head, q, s, self.y.ptr, t, d, self.v)?;
-        for j in 0..t {
-            self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.pick.ptr), i(self.v), Arg::P(self.val.ptr)])?;
-            self.go(g, "ds_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(prev), Arg::P(self.host_dev + (8 * j) as u64)])?;
-            self.go(g, "ds_below", (SUMS as u32 / 2, 1, 1), 1024, 0, &[Arg::P(self.val.ptr), Arg::P(self.ids.ptr), Arg::P(prev), i(self.v), Arg::P(self.host_dev + ((BELOW + j * SUMS) * 4) as u64)])?;
+        if fast {
+            for j in 0..t {
+                let p_in = prev + (4 * j) as u64;
+                let p_out = prev + (4 * (j + 1)) as u64;
+                let val_out = if j + 1 < t { at(&self.y, j * self.v * 4) } else { Arg::P(self.val.ptr) };
+                self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(p_in), Arg::P(self.pick.ptr), i(self.v), val_out])?;
+                self.go(g, "ds_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(p_out), Arg::P(self.host_dev + (8 * j) as u64)])?;
+                if j + 1 < t {
+                    g.record(self.fork2, false)?;
+                    g.wait_aux(self.fork2)?;
+                    g.set_aux(true);
+                    let r = self.go(g, "ds_below", (SUMS as u32 / 2, 1, 1), 1024, 0, &[val_out, Arg::P(self.ids.ptr), Arg::P(p_out), i(self.v), Arg::P(self.host_dev + ((BELOW + j * SUMS) * 4) as u64)]);
+                    g.set_aux(false);
+                    r?;
+                    if j + 2 == t {
+                        g.record_aux(self.join2)?;
+                    }
+                } else {
+                    self.go(g, "ds_below", (SUMS as u32 / 2, 1, 1), 1024, 0, &[val_out, Arg::P(self.ids.ptr), Arg::P(p_out), i(self.v), Arg::P(self.host_dev + ((BELOW + j * SUMS) * 4) as u64)])?;
+                    g.wait(self.join2, false)?;
+                }
+            }
+        } else {
+            for j in 0..t {
+                self.go(g, "ds_pick_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.pick.ptr), i(self.v), Arg::P(self.val.ptr)])?;
+                self.go(g, "ds_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(prev), Arg::P(self.host_dev + (8 * j) as u64)])?;
+                self.go(g, "ds_below", (SUMS as u32 / 2, 1, 1), 1024, 0, &[Arg::P(self.val.ptr), Arg::P(self.ids.ptr), Arg::P(prev), i(self.v), Arg::P(self.host_dev + ((BELOW + j * SUMS) * 4) as u64)])?;
+            }
         }
         Ok(())
     }

@@ -439,6 +439,140 @@ extern "C" __global__ void ds_route(const float *logits, const float *bias, cons
   }
 }
 
+// All T <= 4 tokens routed in one block, plus unique-expert plan written to sel[12..24] (slot, -1 unused) and
+// sel[24..36] (bitmask of pick p = t*3 + j). Grid 1, block 128 * T.
+extern "C" __global__ void ds_route_plan(const float *logits, const float *bias, const int *slot, int *sel, float *wts, unsigned *count, int E, int T, float route_scale) {
+  pdl_entry();
+  __shared__ float sc[4][128], key[4][128];
+  __shared__ int sl[128], out_sel[12], ps[12], pm[12];
+  const int e = threadIdx.x & 127, t = threadIdx.x >> 7;
+  if (t == 0 && e < E) sl[e] = slot[e];
+  if (e < E) {
+    const float lg = logits[t * E + e];
+    sc[t][e] = sqrtf(log1pf(expf(-fabsf(lg))) + fmaxf(lg, 0.f));
+    key[t][e] = sc[t][e] + bias[e];
+  }
+  __syncthreads();
+  int b[3];
+  if (e == 0) {
+    ds_best3(b, key[t], sl, E);
+    const float s = route_scale / (sc[t][b[0]] + sc[t][b[1]] + sc[t][b[2]]);
+#pragma unroll
+    for (int j = 0; j < 3; j++) {
+      const int sj = sl[b[j]];
+      sel[t * 3 + j] = sj;
+      out_sel[t * 3 + j] = sj;
+      wts[t * 3 + j] = sc[t][b[j]] * s;
+    }
+  } else if (e == 32 && count) {
+    ds_best3(b, key[t], nullptr, E);
+#pragma unroll
+    for (int j = 0; j < 3; j++) atomicAdd(count + b[j], 1u);
+  }
+  __syncthreads();
+  if (t == 0 && e == 0) {
+    int nu = 0;
+    for (int p = 0; p < 3 * T; p++) {
+      const int s = out_sel[p];
+      int f = -1;
+      for (int u = 0; u < nu; u++)
+        if (ps[u] == s) {
+          f = u;
+          break;
+        }
+      if (f < 0) {
+        f = nu++;
+        ps[f] = s;
+        pm[f] = 0;
+      }
+      pm[f] |= 1 << p;
+    }
+    for (int u = 0; u < 3 * T; u++) {
+      sel[12 + u] = u < nu ? ps[u] : -1;
+      sel[24 + u] = u < nu ? pm[u] : 0;
+    }
+  }
+}
+
+// Deduplicated ds_gate_up: reads each unique expert once across all T <= 4 tokens (reusing m16n8k64 N=8 columns).
+// Grid (ceil(rows / 16), 3 * T, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) ds_gate_up_dedup(const unsigned *eq, const unsigned *es, const int *sel, const unsigned *xq, const unsigned *xs, float *gu, int rows, int k, int T) {
+  pdl_entry();
+  __shared__ float red[8][64];
+  const int r0 = blockIdx.x * 16, u = blockIdx.y;
+  const int slot = sel[12 + u];
+  if (slot < 0) return;
+  const int mask = sel[24 + u], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  ds_stage(xq, xs, 2 * T, k, k >> 3);
+  const size_t at = (size_t)slot * rows + r0;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  ds_dot<true>(acc, eq + at * (k >> 4), es + at * (k >> 7), 2 * T, k, warp);
+  red[warp][lane] = acc[0] + acc[1], red[warp][32 + lane] = acc[2] + acc[3];
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    const int row = r0 + (threadIdx.x >> 2), t = threadIdx.x & 3;
+    if (t < T && row < rows) {
+      const int m = (mask >> (t * 3)) & 7;
+      if (m) {
+        float v = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) v += red[i][threadIdx.x];
+#pragma unroll
+        for (int j = 0; j < 3; j++)
+          if (m & (1 << j)) gu[((size_t)t * 4 + j) * rows + row] = v;
+      }
+    }
+  }
+}
+
+// Deduplicated ds_down: reads each unique expert once across all picks that selected it, writing per-pick part [3*T][d].
+// Grid (ceil(d / 16), 3 * T, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256) ds_down_dedup(const unsigned *eq, const unsigned *es, const int *sel, const unsigned *hq, const unsigned *hs, float *part, int d, int k, int T) {
+  pdl_entry();
+  __shared__ float red[8][64];
+  const int r0 = blockIdx.x * 16, u = blockIdx.y;
+  const int slot = sel[12 + u];
+  if (slot < 0) return;
+  const int mask = sel[24 + u], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int picks[4], m = 0;
+#pragma unroll
+  for (int p = 0; p < 12; p++)
+    if (p < 3 * T && (mask & (1 << p))) picks[m++] = p;
+  const int W = k >> 5, S = k >> 7;
+  for (int i = threadIdx.x; i < 2 * m * W; i += 256) {
+    const int col = i / W, c = col >> 1, sl = col & 1, w = i % W;
+    ((uint4 *)ds_smem)[i] = *(const uint4 *)(hq + ((size_t)picks[c] * 2 + sl) * (k >> 3) + 4 * w);
+  }
+  for (int i = threadIdx.x; i < 2 * m * S; i += 256) {
+    const int col = i / S, c = col >> 1, sl = col & 1, s_i = i % S;
+    ds_smem[2 * m * W * 4 + i] = hs[((size_t)picks[c] * 2 + sl) * S + s_i];
+  }
+  __syncthreads();
+  const size_t at = (size_t)slot * d + r0;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  ds_dot<true>(acc, eq + at * (k >> 4), es + at * (k >> 7), 2 * m, k, warp);
+  red[warp][lane] = acc[0] + acc[1], red[warp][32 + lane] = acc[2] + acc[3];
+  __syncthreads();
+  if (threadIdx.x < 64) {
+    const int row = r0 + (threadIdx.x >> 2), c = threadIdx.x & 3;
+    if (c < m && row < d) {
+      float v = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; i++) v += red[i][threadIdx.x];
+      part[(size_t)picks[c] * d + row] = v;
+    }
+  }
+}
+
+// a [T][d] += sum_{j=0..2} part[(t * 3 + j) * d + i]. Grid (ceil(d / 256), T), block 256.
+extern "C" __global__ void ds_down_add(const float *__restrict__ part, float *__restrict__ a, int d) {
+  pdl_entry();
+  const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+  if (i >= d) return;
+  const float *p = part + (size_t)(t * 3) * d + i;
+  a[(size_t)t * d + i] += p[0] + p[d] + p[2 * d];
+}
+
 // gu [T][4][rows]: the picks' gate and up rows (2-bit) x their token's columns, the fourth the shared expert's (ds_gemv).
 // Grid (ceil(rows / 16), T, 3), block 256
 extern "C" __global__ void __launch_bounds__(256) ds_gate_up(const unsigned *eq, const unsigned *es, const int *sel, const unsigned *xq, const unsigned *xs, float *gu, int rows, int k) {

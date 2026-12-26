@@ -624,6 +624,15 @@ fn pf_engram_odirect() -> bool {
     *ON
 }
 
+/// LUMA_PF_ENGRAM_URING (default 6; =0 off, falls back to 128-thread pread): number of io_uring O_DIRECT worker threads
+/// for prefill Engram gathers (bit-exact). 4-8 threads at QD=128 stay below NVMe nr_requests while avoiding 128-thread pread contention.
+fn pf_engram_uring() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("LUMA_PF_ENGRAM_URING").ok().and_then(|v| v.parse::<usize>().ok()).map_or(6, |n| if n == 0 { 0 } else { n.clamp(1, 16) })
+    });
+    *N
+}
+
 /// [DS-P41] LUMA_PF_ENGRAM_NOZERO (default on; =0 off): avoid single-thread zero-fill of engram `ubuf` before parallel first-touch writes.
 fn pf_engram_nozero() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_ENGRAM_NOZERO").is_ok_and(|v| v == "0"));
@@ -1071,6 +1080,187 @@ fn engram_pool() -> std::sync::MutexGuard<'static, crate::cpu::pool::Pool> {
     pool_lock(&P)
 }
 
+fn engram_uring_pool() -> std::sync::MutexGuard<'static, crate::cpu::pool::Pool> {
+    static P: std::sync::LazyLock<std::sync::Mutex<crate::cpu::pool::Pool>> = std::sync::LazyLock::new(|| {
+        let n = pf_engram_uring().max(1);
+        let c = if pf_engram_smt() { crate::cpu::pool::engram_cpus() } else { crate::cpu::pool::all_cpus() };
+        let cpus: Vec<usize> = (0..n).map(|t| c[t % c.len()]).collect();
+        std::sync::Mutex::new(crate::cpu::pool::Pool::new(&cpus, std::time::Duration::ZERO))
+    });
+    pool_lock(&P)
+}
+
+/// Read `uniq` FP8 Engram rows of layer `eidx` into `ubuf` (`[uniq.len()][hd]`) using `LUMA_PF_ENGRAM_URING` persistent
+/// io_uring O_DIRECT worker threads (QD=128 per thread). Bit-exact to `read_row_odirect*`.
+fn read_engram_uring<T: Send>(
+    tabs: &crate::model::EngramTables,
+    eidx: usize,
+    uniq: &[u64],
+    ubuf: &mut [T],
+    hd: usize,
+    decode_fn: fn(&crate::model::EngramTables, &[u8], &mut [T]),
+) -> Result<()> {
+    use anyhow::Context;
+    use io_uring::{IoUring, opcode, types};
+    use std::cell::RefCell;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+
+    if uniq.is_empty() {
+        return Ok(());
+    }
+    const QD: usize = 128;
+    const AL: usize = 4096;
+
+    struct UringWorker {
+        ring: IoUring,
+        bounce: *mut u8,
+        lay: std::alloc::Layout,
+        slots: Vec<(usize, u64, u64, usize, i32)>,
+        free: Vec<usize>,
+    }
+    impl Drop for UringWorker {
+        fn drop(&mut self) {
+            if !self.bounce.is_null() {
+                unsafe { std::alloc::dealloc(self.bounce, self.lay) };
+            }
+        }
+    }
+    impl UringWorker {
+        fn new() -> Result<Self> {
+            let ring = IoUring::new((QD * 2) as u32).context("prefill engram io_uring setup")?;
+            if pf_engram_smt() {
+                let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                for &c in crate::cpu::pool::engram_cpus() {
+                    unsafe { libc::CPU_SET(c, &mut cpus) };
+                }
+                let _ = ring.submitter().register_iowq_aff(&cpus);
+            }
+            let lay = std::alloc::Layout::from_size_align(QD * 2 * AL, AL)?;
+            let bounce = unsafe { std::alloc::alloc(lay) };
+            anyhow::ensure!(!bounce.is_null(), "prefill engram io_uring bounce buffer");
+            Ok(Self { ring, bounce, lay, slots: vec![(0, 0, 0, 0, 0); QD], free: (0..QD).rev().collect() })
+        }
+    }
+
+    thread_local! {
+        static WORKER: RefCell<Option<UringWorker>> = const { RefCell::new(None) };
+    }
+
+    let pw = tabs.parts[eidx][0];
+    let ps = tabs.parts[eidx][1];
+    let dfd = tabs.direct_files[pw.file].as_ref().context("missing O_DIRECT engram handle")?.as_raw_fd();
+    let packed = tabs.packed_scales(eidx);
+    let smap = tabs.scale_maps.get(eidx).and_then(|c| c.get());
+    let n_rows_tab = tabs.rows[eidx];
+    let row_bytes = tabs.row_bytes();
+
+    let n_threads = pf_engram_uring().max(1);
+    let n_active = n_threads.min(uniq.len().div_ceil(64)).max(1);
+    let per_thread = uniq.len().div_ceil(n_active).max(1);
+    let parts: Vec<std::sync::Mutex<(&mut [T], &[u64])>> = ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)).map(std::sync::Mutex::new).collect();
+    let err = std::sync::Mutex::new(None::<anyhow::Error>);
+
+    engram_uring_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+        let Some(part) = parts.get(ctx.id) else { return };
+        let mut g = part.lock().unwrap();
+        let (chunk, idc) = &mut *g;
+        let res: Result<()> = WORKER.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                *opt = Some(UringWorker::new()?);
+            }
+            let st = opt.as_mut().unwrap();
+            let mut raw = vec![0u8; row_bytes];
+            let mut next = 0usize;
+            let mut in_flight = 0usize;
+            let mut local_err: Option<anyhow::Error> = None;
+            let mut broken = false;
+            st.free.clear();
+            st.free.extend((0..QD).rev());
+
+            while (local_err.is_none() && next < idc.len()) || in_flight > 0 {
+                if local_err.is_none() {
+                    let mut sq = st.ring.submission();
+                    while next < idc.len() {
+                        let Some(s) = st.free.pop() else { break };
+                        let row = idc[next];
+                        if row >= n_rows_tab {
+                            st.free.push(s);
+                            local_err = Some(anyhow::anyhow!("engram row {row} out of range ({n_rows_tab} rows)"));
+                            break;
+                        }
+                        let off = pw.off + row * pw.bytes as u64;
+                        let a0 = off & !(AL as u64 - 1);
+                        let skip = (off - a0) as usize;
+                        let len = (skip + pw.bytes).next_multiple_of(AL);
+                        st.slots[s] = (next, row, off, skip, (skip + pw.bytes) as i32);
+                        let dst = unsafe { st.bounce.add(s * 2 * AL) };
+                        let sqe = opcode::Read::new(types::Fd(dfd), dst, len as u32).offset(a0).build().user_data(s as u64);
+                        if unsafe { sq.push(&sqe) }.is_err() {
+                            st.free.push(s);
+                            break;
+                        }
+                        next += 1;
+                        in_flight += 1;
+                    }
+                }
+                if in_flight == 0 {
+                    break;
+                }
+                let want_wait = if local_err.is_none() && next < idc.len() { 1 } else { in_flight.min(16) };
+                if let Err(e) = st.ring.submit_and_wait(want_wait) {
+                    local_err.get_or_insert_with(|| anyhow::anyhow!("prefill engram io_uring submit: {e}"));
+                    broken = true;
+                    break;
+                }
+                for cqe in st.ring.completion() {
+                    let s = cqe.user_data() as usize;
+                    in_flight -= 1;
+                    st.free.push(s);
+                    if local_err.is_some() {
+                        continue;
+                    }
+                    let (ci, row, off, skip, want) = st.slots[s];
+                    if cqe.result() >= want {
+                        let src = unsafe { std::slice::from_raw_parts(st.bounce.add(s * 2 * AL + skip), pw.bytes) };
+                        raw[..pw.bytes].copy_from_slice(src);
+                    } else if let Err(e) = tabs.files[pw.file].read_exact_at(&mut raw[..pw.bytes], off) {
+                        local_err = Some(e.into());
+                        continue;
+                    }
+                    if let Some(pk) = packed {
+                        raw[pw.bytes..pw.bytes + ps.bytes].copy_from_slice(&pk.row(row));
+                    } else if let Some((map, mskip)) = smap {
+                        let so = *mskip + row as usize * ps.bytes;
+                        raw[pw.bytes..pw.bytes + ps.bytes].copy_from_slice(&map[so..so + ps.bytes]);
+                    } else if let Err(e) = tabs.files[ps.file].read_exact_at(&mut raw[pw.bytes..pw.bytes + ps.bytes], ps.off + row * ps.bytes as u64) {
+                        local_err = Some(e.into());
+                        continue;
+                    }
+                    decode_fn(tabs, &raw, &mut chunk[ci * hd..(ci + 1) * hd]);
+                }
+            }
+            if broken {
+                if let Some(w) = opt.take() {
+                    std::mem::forget(w);
+                }
+            }
+            match local_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        });
+        if let Err(e) = res {
+            *err.lock().unwrap() = Some(e);
+        }
+    });
+    if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// PinStage's reader threads (LUMA_PREFILL_PIN_THREADS, default 8)
 fn pin_threads() -> usize {
     static N: std::sync::LazyLock<usize> =
@@ -1212,6 +1402,12 @@ fn engram_rows(m: &Model, hist: &[i64], base: usize, tn: usize, eidx: usize) -> 
     };
     let n_elem = uniq.len() * hd;
     let use_odirect = eidx == 0 && pf_engram_odirect();
+    let can_uring = use_odirect
+        && pf_engram_uring() > 0
+        && tabs.fmt == crate::model::EngramFmt::Fp8
+        && tabs.parts[eidx].len() == 2
+        && tabs.parts[eidx][0].bytes <= 4096
+        && tabs.direct_files.get(tabs.parts[eidx][0].file).and_then(|x| x.as_ref()).is_some();
     let use_bf16 = compact && pf_engram_bf16() && tabs.fmt == crate::model::EngramFmt::Fp8;
     let per_thread = uniq.len().div_ceil(ENGRAM_THREADS).max(1);
     struct FreeAligned(*mut u8, std::alloc::Layout);
@@ -1231,43 +1427,47 @@ fn engram_rows(m: &Model, hist: &[i64], base: usize, tn: usize, eidx: usize) -> 
         } else {
             vec![0u16; n_elem]
         };
-        let parts: Vec<std::sync::Mutex<(&mut [u16], &[u64])>> = ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)).map(std::sync::Mutex::new).collect();
-        let err = std::sync::Mutex::new(None::<anyhow::Error>);
-        engram_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
-            let Some(part) = parts.get(ctx.id) else { return };
-            let mut g = part.lock().unwrap();
-            let (chunk, idc) = &mut *g;
-            let mut raw = vec![0u8; tabs.row_bytes()];
-            if use_odirect {
-                let lay = std::alloc::Layout::from_size_align(8192, 4096).unwrap();
-                let ptr = unsafe { std::alloc::alloc(lay) };
-                let _guard = FreeAligned(ptr, lay);
-                let mut bounce = if ptr.is_null() {
-                    None
-                } else {
-                    Some(unsafe { std::slice::from_raw_parts_mut(ptr, 8192) })
-                };
-                for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
-                    let r = match bounce.as_deref_mut() {
-                        Some(b) => tabs.read_row_odirect_bf16(eidx, row, &mut raw, b, o),
-                        None => tabs.read_row_bf16(eidx, row, &mut raw, o),
+        if can_uring {
+            read_engram_uring(tabs, eidx, &uniq, &mut ubuf, hd, crate::model::EngramTables::decode_bf16)?;
+        } else {
+            let parts: Vec<std::sync::Mutex<(&mut [u16], &[u64])>> = ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)).map(std::sync::Mutex::new).collect();
+            let err = std::sync::Mutex::new(None::<anyhow::Error>);
+            engram_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+                let Some(part) = parts.get(ctx.id) else { return };
+                let mut g = part.lock().unwrap();
+                let (chunk, idc) = &mut *g;
+                let mut raw = vec![0u8; tabs.row_bytes()];
+                if use_odirect {
+                    let lay = std::alloc::Layout::from_size_align(8192, 4096).unwrap();
+                    let ptr = unsafe { std::alloc::alloc(lay) };
+                    let _guard = FreeAligned(ptr, lay);
+                    let mut bounce = if ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { std::slice::from_raw_parts_mut(ptr, 8192) })
                     };
-                    if let Err(e) = r {
-                        *err.lock().unwrap() = Some(e);
-                        return;
+                    for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
+                        let r = match bounce.as_deref_mut() {
+                            Some(b) => tabs.read_row_odirect_bf16(eidx, row, &mut raw, b, o),
+                            None => tabs.read_row_bf16(eidx, row, &mut raw, o),
+                        };
+                        if let Err(e) = r {
+                            *err.lock().unwrap() = Some(e);
+                            return;
+                        }
+                    }
+                } else {
+                    for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
+                        if let Err(e) = tabs.read_row_bf16(eidx, row, &mut raw, o) {
+                            *err.lock().unwrap() = Some(e);
+                            return;
+                        }
                     }
                 }
-            } else {
-                for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
-                    if let Err(e) = tabs.read_row_bf16(eidx, row, &mut raw, o) {
-                        *err.lock().unwrap() = Some(e);
-                        return;
-                    }
-                }
+            });
+            if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e);
             }
-        });
-        if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(e);
         }
         EngramData::CompactBf16 { idx: compact_idx, ubuf }
     } else {
@@ -1279,44 +1479,48 @@ fn engram_rows(m: &Model, hist: &[i64], base: usize, tn: usize, eidx: usize) -> 
         } else {
             vec![0f32; n_elem]
         };
-        // on engram_pool's persistent threads (it spawned 128 per call), each its share of the rows
-        let parts: Vec<std::sync::Mutex<(&mut [f32], &[u64])>> = ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)).map(std::sync::Mutex::new).collect();
-        let err = std::sync::Mutex::new(None::<anyhow::Error>);
-        engram_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
-            let Some(part) = parts.get(ctx.id) else { return };
-            let mut g = part.lock().unwrap();
-            let (chunk, idc) = &mut *g;
-            let mut raw = vec![0u8; tabs.row_bytes()];
-            if use_odirect {
-                let lay = std::alloc::Layout::from_size_align(8192, 4096).unwrap();
-                let ptr = unsafe { std::alloc::alloc(lay) };
-                let _guard = FreeAligned(ptr, lay);
-                let mut bounce = if ptr.is_null() {
-                    None
-                } else {
-                    Some(unsafe { std::slice::from_raw_parts_mut(ptr, 8192) })
-                };
-                for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
-                    let r = match bounce.as_deref_mut() {
-                        Some(b) => tabs.read_row_odirect(eidx, row, &mut raw, b, o),
-                        None => tabs.read_row(eidx, row, &mut raw, o),
+        if can_uring {
+            read_engram_uring(tabs, eidx, &uniq, &mut ubuf, hd, crate::model::EngramTables::decode)?;
+        } else {
+            // on engram_pool's persistent threads (it spawned 128 per call), each its share of the rows
+            let parts: Vec<std::sync::Mutex<(&mut [f32], &[u64])>> = ubuf.chunks_mut(per_thread * hd).zip(uniq.chunks(per_thread)).map(std::sync::Mutex::new).collect();
+            let err = std::sync::Mutex::new(None::<anyhow::Error>);
+            engram_pool().run(&|ctx: &crate::cpu::pool::Ctx| {
+                let Some(part) = parts.get(ctx.id) else { return };
+                let mut g = part.lock().unwrap();
+                let (chunk, idc) = &mut *g;
+                let mut raw = vec![0u8; tabs.row_bytes()];
+                if use_odirect {
+                    let lay = std::alloc::Layout::from_size_align(8192, 4096).unwrap();
+                    let ptr = unsafe { std::alloc::alloc(lay) };
+                    let _guard = FreeAligned(ptr, lay);
+                    let mut bounce = if ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { std::slice::from_raw_parts_mut(ptr, 8192) })
                     };
-                    if let Err(e) = r {
-                        *err.lock().unwrap() = Some(e);
-                        return;
+                    for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
+                        let r = match bounce.as_deref_mut() {
+                            Some(b) => tabs.read_row_odirect(eidx, row, &mut raw, b, o),
+                            None => tabs.read_row(eidx, row, &mut raw, o),
+                        };
+                        if let Err(e) = r {
+                            *err.lock().unwrap() = Some(e);
+                            return;
+                        }
+                    }
+                } else {
+                    for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
+                        if let Err(e) = tabs.read_row(eidx, row, &mut raw, o) {
+                            *err.lock().unwrap() = Some(e);
+                            return;
+                        }
                     }
                 }
-            } else {
-                for (o, &row) in chunk.chunks_mut(hd).zip(idc.iter()) {
-                    if let Err(e) = tabs.read_row(eidx, row, &mut raw, o) {
-                        *err.lock().unwrap() = Some(e);
-                        return;
-                    }
-                }
+            });
+            if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e);
             }
-        });
-        if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(e);
         }
         if compact {
             EngramData::Compact { idx: compact_idx, ubuf }

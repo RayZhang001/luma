@@ -844,7 +844,7 @@ impl CpuWorker {
                         };
                     let waited = tw.elapsed();
                     if pred_out {
-                        let kread = if nt > 1 { PRED_ROWS_K } else { lookahead_k() };
+                        let kread = if nt > 1 { (nt * lookahead_k().min(64 / nt)).min(PRED_ROWS_K) } else { lookahead_k() };
                         let ids: Vec<i32> = unsafe { std::slice::from_raw_parts(xch.at::<i32>(PRED + 64), kread) }.iter().copied().filter(|&e| e >= 0).collect();
                         let (ids, (exps, kinds, t16_call)) = plan_of(&ids);
                         // LUMA_LOOKAHEAD2=2: the later prediction, where the GPU publishes one for this layer

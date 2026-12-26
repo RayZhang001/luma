@@ -17,6 +17,21 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.3 - 2026-12-26
+
+DeepSeek V4.1 Flash decodes faster with bit-identical outputs through concurrent shared-expert execution and a faster DSpark draft stack. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):
+
+| | v1.9.2 | v1.9.3 | |
+|---|---:|---:|---:|
+| DSpark draft call (3 tokens, standalone) | 0.635 ms | 0.560 ms | -11.8% |
+| DSpark draft call + 2 context rows | 0.664 ms | 0.605 ms | -8.9% |
+| Drafted decode (3 real conversations, 28,877 tokens, 3 rounds) | 113.3–127.9 tok/s | 114.7–128.9 tok/s | +0.5% to +1.2% |
+
+- DeepSeek decode, bit-exact:
+  - Single-slot EXL3 decode runs the shared expert on a high-priority side stream beside GPU0's routed experts in both single-token steps and multi-token passes (`LUMA_SH_STREAM`, default `1`; `0` restores serial execution). Zero extra VRAM.
+- DeepSeek DSpark draft model, bit-exact:
+  - Deduplicates routed FFN experts across the 3 drafted tokens (`ds_route_plan`, `ds_gate_up_dedup`, `ds_down_dedup`, `ds_down_add`) so each unique expert matrix is read once per stage, overlaps `ds_kv`, `sh_gu`, `sh_dn`, and `ds_below` on the auxiliary stream, and uses clustered post-norms (`ablate_tail_cl`) in `Dspark::post` (`LUMA_DSPARK_FAST`, default on; `0` restores the serial per-token path). Zero extra VRAM.
+
 ## v1.9.2 - 2026-12-26
 
 DeepSeek V4.1 Flash reads prompts faster through `io_uring` `O_DIRECT` Engram gathers and an independent int8 `o_b` projection bit, and trims redundant lookahead reads during multi-token decode. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):

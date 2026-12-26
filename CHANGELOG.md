@@ -17,6 +17,25 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.2 - 2026-12-26
+
+DeepSeek V4.1 Flash reads prompts faster through `io_uring` `O_DIRECT` Engram gathers and an independent int8 `o_b` projection bit, and trims redundant lookahead reads during multi-token decode. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):
+
+| | v1.9.1 (`LUMA_PF_M1_I8=5`) | v1.9.2 (`LUMA_PF_M1_I8=13`) | |
+|---|---:|---:|---:|
+| Cold prefill, 8,192 tokens | 1.93 s | 1.87 s | -3.1% |
+| Cold prefill, 30K tokens | 3.66 s | 3.45 s | -5.7% |
+| Cold prefill, 58K tokens | 5.89 s | 5.66 s | -3.9% |
+| Cold prefill, 237K tokens | 21.62 s | 20.88 s | -3.4% |
+| Full 1M-token prompt (1,048,231 tokens) | 120.9 s | 117.3 s | -3.0% |
+
+- DeepSeek prefill, bit-exact:
+  - Layer-1 Engram table gathers use batched `io_uring` `O_DIRECT` rings across worker threads (`LUMA_PF_ENGRAM_URING`, default `6`; `0` restores `pread`). Cuts layer-1 gather time by 19% on fragmented NVMe files with identical logits.
+- DeepSeek prefill, opt-in int8 dense projections:
+  - `LUMA_PF_M1_I8` splits `o_b` (bit `8`) and `q_b` (bit `16`) so `o_b` can run on int8 tensor cores (`=13`: routed experts + shared expert + `o_a` + `o_b`) while keeping `q_b` in FP16. Bit `2` continues to enable both `o_b` and `q_b` together for backward compatibility.
+- DeepSeek decode, bit-exact:
+  - Multi-token lookahead reads only the `(nt * lookahead_k).min(64)` entries published by the router instead of scanning unused tail slots.
+
 ## v1.9.1 - 2026-12-26
 
 DeepSeek V4.1 Flash decodes faster with the same outputs, reads prompts sooner, and keeps its conversations on disk through restarts

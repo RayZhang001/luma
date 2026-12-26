@@ -379,7 +379,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_PF_MOE_FUSE` | on | Fused routed-expert prologues and epilogues |
 | `LUMA_PF_ONCE_DQ` | on | Dense attention, shared expert and Engram matrices dequantized once per layer when a layer runs several passes |
 | `LUMA_PF_MOE_SCHED` | on | Fused three-matrix EXL3 dequantization, allocation-free counting sort, and the CPU share started before GPU1's work is enqueued |
-| `LUMA_PF_M1_I8` | `0` | *Experimental.* Prefill multiplies EXL3 matrices on the int8 tensor cores (about twice the f16 rate): weights as int8 codes, inputs as int8 with one scale a row, exact int32 sums. A sum of `1` (the routed experts, on both GPUs), `2` (`q_b` and `o_b`) and `4` (`o_a` and the shared expert). Changes outputs |
+| `LUMA_PF_M1_I8` | `0` | *Experimental.* Prefill multiplies EXL3 matrices on the int8 tensor cores (about twice the f16 rate): weights as int8 codes, inputs as int8 with one scale a row, exact int32 sums. A sum of `1` (the routed experts, on both GPUs), `2` (`q_b` and `o_b`), `4` (`o_a` and the shared expert), `8` (`o_b` alone) and `16` (`q_b` alone). Changes outputs |
 | `LUMA_PF_ATTN_FUSE` | on | Fused norm, ablation and packing kernels around attention |
 | `LUMA_PF_ATTN_FAST` | off | *Experimental.* `1`: the tensor-core attention rounds q and p to one bf16 instead of two (about 1.6x faster attention kernel). Changes outputs |
 | `LUMA_PF_G1_EARLY` | on | When a chunk takes the second GPU several batches of rows (`LUMA_PF_G1_ROWS`), each batch starts as soon as its rows are routed, beside the first GPU's attention over the later rows. Changes outputs at the level of a different split. `0`: all of them after the whole chunk's attention |

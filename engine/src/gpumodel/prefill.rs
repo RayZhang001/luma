@@ -1005,7 +1005,7 @@ impl GpuModel<'_> {
             }
         }
         for l in &self.layers {
-            for w in [(&l.q_b, I8_QOB), (&l.o_b, I8_QOB), (&l.o_a, I8_OSH), (&l.sh_gate, I8_OSH), (&l.sh_down, I8_OSH)].into_iter().filter(|w| dense_i8(w.0, w.1)) {
+            for w in [(&l.q_b, I8_QOB | I8_M1_QB), (&l.o_b, I8_QOB | I8_M1_OB), (&l.o_a, I8_OSH), (&l.sh_gate, I8_OSH), (&l.sh_down, I8_OSH)].into_iter().filter(|w| dense_i8(w.0, w.1)) {
                 let m = w.0.m1.as_ref().unwrap();
                 shapes.insert((2, m.k, m.n, m.n));
             }
@@ -1529,11 +1529,13 @@ fn t16_k2(ty: i32) -> Result<usize> {
     crate::t16::k2(GType::from_id((ty % 2000) as u32)?).ok_or_else(|| anyhow::anyhow!("type {ty} is not T16"))
 }
 
-/// LUMA_PF_M1_I8's bits for the dense matrices: q_b and o_b; o_a and the shared expert
+/// LUMA_PF_M1_I8's bits for the dense matrices: q_b and o_b (2), o_a and the shared expert (4), o_b alone (8), q_b alone (16)
 const I8_QOB: u8 = 2;
 const I8_OSH: u8 = 4;
+const I8_M1_OB: u8 = 8;
+const I8_M1_QB: u8 = 16;
 /// LUMA_PF_M1_I8 (read once; default 0): prefill's EXL3 mul1 products on int8 tensor cores (kernels/pf_m1_i8.cuh), a sum of
-/// 1: the routed experts, on both GPUs; I8_QOB; I8_OSH. Class A
+/// 1: the routed experts, on both GPUs; I8_QOB (q_b + o_b); I8_OSH (o_a + shared); I8_M1_OB (o_b); I8_M1_QB (q_b). Class A
 pub(crate) fn pf_m1_i8() -> u8 {
     static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| std::env::var("LUMA_PF_M1_I8").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     *M
@@ -2458,8 +2460,8 @@ impl GpuModel<'_> {
         self.dequant_dmat_f16(&l.kv, 0, kv)?;
         if need_full {
             self.dequant_dmat_f16(&l.q_a, 0, q_a)?;
-            self.dequant_dmat(&l.q_b, 0, q_b, I8_QOB)?;
-            self.dequant_dmat(&l.o_b, 0, o_b, I8_QOB)?;
+            self.dequant_dmat(&l.q_b, 0, q_b, I8_QOB | I8_M1_QB)?;
+            self.dequant_dmat(&l.o_b, 0, o_b, I8_QOB | I8_M1_OB)?;
             for (gi, &p) in o_a.iter().enumerate() {
                 self.dequant_dmat(&l.o_a, gi, p, I8_OSH)?;
             }
@@ -3351,7 +3353,7 @@ impl GpuModel<'_> {
                 self.gemm(pb, &l.q_a, xf, pb.qr.ptr, nf)?;
             }
             self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, nf, true)?;
-            if dense_i8(&l.q_b, I8_QOB) {
+            if dense_i8(&l.q_b, I8_QOB | I8_M1_QB) {
                 let (y, ldy) = (pb.q.ptr, l.q_b.rows);
                 let out = if q_bf16 { DenseOut::Q { y, ldy, pos: posf, compressed } } else { DenseOut::F32 { y, ldy } };
                 self.gemm_m1_i8(pb, &l.q_b, 0, aw.map(|a| a.q_b), "pack_t16_pre_i8", pb.qr.ptr, l.q_b.cols, out, nf)?;
@@ -3515,7 +3517,7 @@ impl GpuModel<'_> {
             }
         }
         let fuse_ob_bf16 = pf_attn_fuse() && pf_t16_fuse() && l.o_b.m1.as_ref().is_some_and(|m1| m1.k % 128 == 0);
-        if dense_i8(&l.o_b, I8_QOB) {
+        if dense_i8(&l.o_b, I8_QOB | I8_M1_OB) {
             self.gemm_m1_i8(pb, &l.o_b, 0, aw.map(|a| a.o_b), "pack_t16_pre_bf16_i8", pb.r.ptr, l.o_b.cols, DenseOut::F32 { y: rowf(pb.a.ptr, d), ldy: l.o_b.rows }, nf)
         } else if fuse_ob_bf16 {
             let m1 = l.o_b.m1.as_ref().unwrap();

@@ -454,6 +454,9 @@ pub struct GpuModel<'m> {
     /// layer's attention weights with real loads (l2_prefetch_ld) on this low-priority stream, ordered after the main
     /// stream's work by the event; nothing waits for it
     l2pf_ld: Option<(crate::gpu::Event, crate::gpu::BgStream)>,
+    /// LUMA_SH_STREAM: high-priority stream and fork/join events for running the shared expert beside routed experts
+    /// (mode 1: after router+lookahead, 2: from FFN input using a disjoint slice of `tmp`)
+    sh_stream: Option<(crate::gpu::Event, crate::gpu::Event, crate::gpu::BgStream, u8)>,
     /// this slot's prefill and decode apply `ablate` (`set_ablate`, the server's per-request switch; default
     /// on); off, `ablate_rows` launches nothing, as without LUMA_ABLATE
     ablate_on: bool,
@@ -1522,6 +1525,7 @@ impl<'m> GpuModel<'m> {
             la_pred: None,
             l0p: None,
             l2pf_ld: None,
+            sh_stream: None,
             ablate_on: true,
             prof: std::env::var_os("LUMA_PROF").map(|_| Default::default()),
             progress: None,
@@ -1600,6 +1604,18 @@ impl<'m> GpuModel<'m> {
         // 3090's 6 MB; 0 off): l2_prefetch_attn's real loads on a low-priority stream of their own
         if l2pf_mode() != L2pf::Off && gm.g.l2 >= 64 << 20 && std::env::var("LUMA_L2PF_LD").map_or(true, |v| v != "0") {
             gm.l2pf_ld = Some((gm.g.event()?, gm.g.bg_stream()?));
+        }
+        // LUMA_SH_STREAM (default 1 when single-slot; 0 off; 2 from FFN input): run the EXL3 shared expert on a
+        // high-priority stream of its own beside GPU0's routed experts (and router/lookahead in mode 2).
+        if pl.slots <= 1 {
+            let mode = match std::env::var("LUMA_SH_STREAM").as_deref() {
+                Ok("0") => 0u8,
+                Ok("2") => 2u8,
+                _ => 1u8,
+            };
+            if mode > 0 {
+                gm.sh_stream = Some((gm.g.event()?, gm.g.event()?, gm.g.hi_stream()?, mode));
+            }
         }
         if pl.slots > 1 && (crate::handoff::lookahead2() > 0 || crate::handoff::l0_pred()) {
             eprintln!("warning: LUMA_LOOKAHEAD2 and LUMA_L0_PRED run with one slot: off with --slots {}", pl.slots);
@@ -2893,6 +2909,26 @@ impl<'m> GpuModel<'m> {
         // always publishes a plan (the lane's kernels wait for it). Its PCIe reads
         // only move uploads in time: every lent-tail switch-in waits for a fixed step (`lend_poll`).
         let lane_go = fused && !deferred && self.gpu_lane.is_some();
+        let sh_mode = self
+            .sh_stream
+            .as_ref()
+            .filter(|_| {
+                fused
+                    && !deferred
+                    && !self.skip_experts
+                    && self.exp0.is_some()
+                    && self.la_pred.is_none()
+                    && l.gate_w.m1.is_none()
+                    && self.layers.get(li + 1).is_none_or(|n| n.gate_w.m1.is_none())
+                    && l.sh_gate.m1.is_some()
+                    && l.sh_up.m1.is_some()
+                    && l.sh_down.m1.is_some()
+                    && 16384 + 3 * c.inter * 4 <= self.tmp.bytes
+            })
+            .map_or(0, |s| s.3);
+        if sh_mode == 2 {
+            self.shared_side(li, x, a, 1, true)?;
+        }
         static ROUTER_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_ROUTER_FUSE").is_ok_and(|v| v == "0"));
         let fuse_gate_pub = fused
             && *ROUTER_FUSE
@@ -3045,6 +3081,9 @@ impl<'m> GpuModel<'m> {
                 self.g.launch(self.k["publish_pred"], (1, 1, 1), 32, 0, &[Arg::P(pidx), Arg::I(k as i32), Arg::P(d0), Arg::I(seq as i32)])?;
             }
         }
+        if sh_mode == 1 {
+            self.shared_side(li, x, a, 1, false)?;
+        }
         match self.exp0.as_ref() {
             Some(s0) => s0.run_device(&self.g, li, idx_buf, idx_buf + 256, c.top_k, x, self.out0.ptr)?,
             None => self.g.memset(self.out0.ptr, d * 4)?,
@@ -3054,12 +3093,17 @@ impl<'m> GpuModel<'m> {
         if want_l2pf && l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
         }
-        let inter = c.inter;
-        let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (inter * 4) as u64, self.tmp.ptr + (2 * inter * 4) as u64);
-        let l = &self.layers[li];
-        self.shared_gate_up(l, x, g_ptr, u_ptr, 1)?;
-        self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-        self.gemv(&l.sh_down, hm, a)?;
+        if sh_mode > 0 {
+            let jn = self.sh_stream.as_ref().unwrap().1;
+            self.g.wait(jn, false)?;
+        } else {
+            let inter = c.inter;
+            let (g_ptr, u_ptr, hm) = (self.tmp.ptr, self.tmp.ptr + (inter * 4) as u64, self.tmp.ptr + (2 * inter * 4) as u64);
+            let l = &self.layers[li];
+            self.shared_gate_up(l, x, g_ptr, u_ptr, 1)?;
+            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
+            self.gemv(&l.sh_down, hm, a)?;
+        }
         // layer li + 1's attention weights into L2 while GPU0 waits for the CPU's experts (LUMA_L2PF)
         if want_l2pf && !l2pf_early {
             self.l2_prefetch_attn(li + 1)?;
@@ -3484,6 +3528,29 @@ impl<'m> GpuModel<'m> {
             }
         };
         self.g.launch(self.k[kn], ((s * m1.n / 128) as u32, batch as u32, 1), 128, smem, &args)
+    }
+
+    /// LUMA_SH_STREAM: run layer `li`'s shared expert (`t` rows) on its high-priority stream, writing `a`
+    fn shared_side(&self, li: usize, x: u64, a: u64, t: usize, offset_tmp: bool) -> Result<()> {
+        let (fk, jn, st, _) = self.sh_stream.as_ref().unwrap();
+        let l = &self.layers[li];
+        let inter = self.m.cfg.inter;
+        let base = self.tmp.ptr + if offset_tmp { 16384 } else { 0 };
+        let (g_ptr, u_ptr, hm) = (base, base + (t * inter * 4) as u64, base + (2 * t * inter * 4) as u64);
+        self.g.record(*fk, false)?;
+        self.g.wait_bg(*fk, st)?;
+        self.g.on_bg(st, || -> Result<()> {
+            self.shared_gate_up(l, x, g_ptr, u_ptr, t)?;
+            self.g.launch(
+                self.k["swiglu"],
+                ((inter as u32).div_ceil(256), t as u32, 1),
+                256,
+                0,
+                &[Arg::P(g_ptr), Arg::P(u_ptr), Arg::I(inter as i32), Arg::P(0), Arg::P(hm), Arg::I(inter as i32), Arg::F(self.m.cfg.swiglu_limit)],
+            )?;
+            if t > 1 { self.gemv_t(&l.sh_down, hm, a, t) } else { self.gemv(&l.sh_down, hm, a) }
+        })?;
+        self.g.record_bg(*jn, st)
     }
 
     /// the shared expert's gate and up for `t` tokens into g / u (u = g + t * inter floats): with the EXL3 dense

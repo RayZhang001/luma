@@ -655,6 +655,23 @@ impl GpuModel<'_> {
         let d0 = self.xch_dev.0;
         let l = &self.layers[li];
         let nthr = ((ne + 31) & !31) as u32;
+        let sh_mode = self
+            .sh_stream
+            .as_ref()
+            .filter(|_| {
+                self.exp0.is_some()
+                    && self.la_pred.is_none()
+                    && l.gate_w.m1.is_none()
+                    && self.layers.get(li + 1).is_none_or(|n| n.gate_w.m1.is_none())
+                    && l.sh_gate.m1.is_some()
+                    && l.sh_up.m1.is_some()
+                    && l.sh_down.m1.is_some()
+                    && 16384 + 3 * t * inter * 4 <= self.tmp.bytes
+            })
+            .map_or(0, |s| s.3);
+        if sh_mode == 2 {
+            self.shared_side(li, p.x.ptr, p.a.ptr, t, true)?;
+        }
         let lane = self.gpu_lane.is_some() && self.lane_tab.is_some() && handoff::lane_dplan_on() && handoff::lane_span2_on();
         let tword = t as i32 | if lane { handoff::NTOK_LANE } else { 0 };
         static ROUTER_FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_ROUTER_FUSE").is_ok_and(|v| v == "0"));
@@ -699,16 +716,24 @@ impl GpuModel<'_> {
                 self.g.launch(self.k["publish_pred_rows"], (1, 1, 1), 32, 0, &[Arg::P(pidx), i(t), i(k), i(kpub), Arg::P(d0), Arg::I(seq as i32)])?;
             }
         }
+        if sh_mode == 1 {
+            self.shared_side(li, p.x.ptr, p.a.ptr, t, false)?;
+        }
         self.exp0.as_ref().unwrap().run_device_fast(&self.g, li, sel, wts, c.top_k, t, p.x.ptr, self.out0.ptr)?;
         let (l2pf, early) = self.l2pf_when(li);
         if l2pf && early {
             self.l2_prefetch_attn(li + 1)?;
         }
-        let l = &self.layers[li];
-        let (g, u, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
-        self.shared_gate_up(l, p.x.ptr, g, u, t)?;
-        self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g), Arg::P(u), i(inter), Arg::P(0), Arg::P(hm), i(inter), Arg::F(c.swiglu_limit)])?;
-        self.gemv_t(&l.sh_down, hm, p.a.ptr, t)?;
+        if sh_mode > 0 {
+            let jn = self.sh_stream.as_ref().unwrap().1;
+            self.g.wait(jn, false)?;
+        } else {
+            let l = &self.layers[li];
+            let (g, u, hm) = (self.tmp.ptr, self.tmp.ptr + (t * inter * 4) as u64, self.tmp.ptr + (2 * t * inter * 4) as u64);
+            self.shared_gate_up(l, p.x.ptr, g, u, t)?;
+            self.g.launch(self.k["swiglu"], ((inter as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(g), Arg::P(u), i(inter), Arg::P(0), Arg::P(hm), i(inter), Arg::F(c.swiglu_limit)])?;
+            self.gemv_t(&l.sh_down, hm, p.a.ptr, t)?;
+        }
         if l2pf && !early {
             self.l2_prefetch_attn(li + 1)?;
         }

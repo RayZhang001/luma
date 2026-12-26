@@ -317,6 +317,7 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_FUSE_TAIL` | on | Fused decode layer tail; `0` runs the separate kernels |
 | `LUMA_COMBINE_NORM` | on | The expert combine and the next layer's RMSNorm in one kernel (with the fused tail, at layers without a following Engram layer); `0` separates them |
 | `LUMA_ROUTER_FUSE` | on | The router fused with the gate publish; `0` separates them |
+| `LUMA_SH_STREAM` | `1` | Single-slot EXL3 decode: run the shared expert on a high-priority stream beside GPU0's routed experts (`1`: after router and lookahead; `2`: from the FFN input; `0`: serial on the main stream) |
 | `LUMA_XCH_ZCOPY` | on | The CPU worker reads its inputs from and adds its outputs into mapped host memory directly (not with `LUMA_DEFER` or `LUMA_XCAP`); `0` copies them |
 | `LUMA_STEP_OPT` | on | Single-pass argmax and step slice; `0` uses the previous kernels |
 | `LUMA_GPU_TOPK` | on | Sampled requests with `top_k` <= 128 and no penalties or logprobs take the top 128 logits on the GPU; `0` disables it |

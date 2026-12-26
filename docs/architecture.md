@@ -236,10 +236,12 @@ conversation.
   computes. It can therefore be cut down freely: a pack keeps the experts and the tokens that matter most, its experts at 2
   bits, the rest at 4 ([formats](formats.md#dspark-draft-model)). The tokens it can guess follow the conversation: at each
   request, words of the prompt it does not know replace the least frequent of those it does.
-- **The request's draws.** A request that samples from the whole vocabulary at temperature 1 takes the token whose stretch of
-  [0, 1), in the order of token ids, holds its next random number, and that number is known beforehand. Where it falls within the
-  draft model's own stretches tells how likely the guess is far better than the guess's probability, so fewer wrong and more right
-  guesses are sent (`Guess::drawn`).
+- **The request's noise.** A request that samples from the whole vocabulary takes the token with the largest logit / T plus noise,
+  and the noise is known before the target's logits are (Sampling on the GPU, below). The draft model adds the same noise to its own
+  logits: its winner is mostly the target's too, and by how much it leads tells how likely (`ds_race_pick`). A copied token is
+  judged with its noise as well, and where three copied tokens are all nearly sure the draft model is not asked. With `LUMA_GUMBEL=0`
+  the next random number is what is known beforehand: at temperature 1, where it falls within the draft model's own stretches of
+  [0, 1) judges a guess (`Guess::drawn`).
 - **Tensor cores on both sides.** Activations are cut into two MXFP4 columns, the values and what the first cut leaves of
   them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
   registers. A call takes 0.7 ms on an RTX 5090.
@@ -289,6 +291,9 @@ VRAM. It changes the model's routing (logged at load); off by default.
   prefetch hints); bit-exact.
 - **Sampling on the GPU.** With sampled `top_k` up to 128 and no penalties or logprobs, the top-128 logits are taken on
   the GPU (`LUMA_GPU_TOPK`); with `top_k = 0`, full-vocabulary and nucleus sampling run there too (`LUMA_GPU_SAMPLE`).
+  Sampling from the whole vocabulary (`top_p` 1, no penalties) is a race (`noise.rs`, `kernels/noise.cuh`; `LUMA_GUMBEL`): the token
+  with the largest logit / T plus Gumbel noise wins, which is exactly a draw from the softmax. The noise is a hash of the request's
+  seed, the token's place in the reply and its id, so single steps, passes and the CPU give the same reply.
 - **Old paths.** `LUMA_SYNC_MOE`, `LUMA_MOE_DEVICE` and `LUMA_OLD_MOE` restore the host-synchronous and GGUF-block
   expert paths, for comparison ([settings](settings.md#debug)).
 

@@ -4596,11 +4596,11 @@ impl<'m> GpuModel<'m> {
         self.ds.as_mut().map_or(Ok(()), |n| n.words(&self.g, text))
     }
 
-    /// LUMA_DSPARK: guesses at the tokens after `next`, the one picked last (`Dspark::draft`)
-    pub fn guess(&mut self, next: u32) -> Result<Option<[dspark::Guess; dspark::GUESSES]>> {
+    /// LUMA_DSPARK: guesses at the tokens after `next`, the one picked last, for races or not (`Dspark::draft`)
+    pub fn guess(&mut self, next: u32, race: dspark::Race) -> Result<Option<[dspark::Guess; dspark::GUESSES]>> {
         let (m, pos) = (self.m, self.pos);
         self.g.bind();
-        self.ds.as_mut().map_or(Ok(None), |n| n.draft(&self.g, pos, next, |x| m.embed.dequant(next as usize, x)))
+        self.ds.as_mut().map_or(Ok(None), |n| n.draft(&self.g, pos, next, race, |x| m.embed.dequant(next as usize, x)))
     }
 
     /// A step that failed before its step_end: the CPU worker counts every route the step published (its own

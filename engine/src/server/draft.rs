@@ -8,6 +8,8 @@
 //! either makes it, one the other source contradicts less sure.
 //! Right or wrong, drafts change the speed alone: the caller compares them with the tokens it picks.
 
+use crate::noise::noise;
+
 /// most tokens of a pass
 pub const PASS_T: usize = 4;
 
@@ -36,6 +38,15 @@ type Fit = [f32; 4];
 const SHARED: [Fit; 3] = [[1.1, 0.35, 0.95, -0.4], [-1.45, 0.85, -0.25, -0.1], [-0.6, -0.25, 0.8, -0.8]];
 /// one source alone, or behind a place where they differed: the copy, the guess
 const ALONE: [Fit; 2] = [[-0.1, 0.9, 0.0, 0.0], [-0.05, 0.0, 0.95, -0.2]];
+/// The same where the request's races are known (`Drafter::race`): the copy's chance and the guess's carry the noise already
+const RACED: ([Fit; 3], [Fit; 2]) = (
+    [[1.38, 0.47, 0.91, -0.6], [-1.44, 0.93, -0.33, 0.25], [-0.53, -0.28, 0.82, -0.42]],
+    [[-0.05, 1.0, 0.0, 0.0], [-0.09, 0.0, 0.9, -0.44]],
+);
+/// a copied token's chance in log-odds, from its rate and the noise it has in its race; past the first place
+const TOLD: [f32; 4] = [-0.42, 0.91, 0.29, -0.09];
+/// copies all as sure as this need no draft model
+const SURE: f32 = 0.9;
 /// where asking the draft model has not paid lately, it is asked once in so many times all the same
 const PROBE: u32 = 16;
 /// a call may lose so many tokens by `worth` and is made all the same: what it teaches the rates is not counted there
@@ -71,6 +82,8 @@ pub struct Drafter {
     called: bool,
     /// the copied tokens, what their outcome counts for, their rates
     copied: Vec<(u32, Key, f32)>,
+    /// the keys of the next places' races (`race`)
+    keys: Option<[u64; PASS_T - 1]>,
     /// what the copies alone promise beyond their time's worth
     copies: f32,
     /// ms of a step (0: none yet); a pass's cost in steps by its tokens
@@ -97,6 +110,10 @@ fn agreement(agree: usize, of: usize) -> usize {
     }
 }
 
+fn logistic(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
 fn odds(p: f32) -> f32 {
     let p = p.clamp(0.005, 0.995);
     (p / (1.0 - p)).ln()
@@ -105,7 +122,7 @@ fn odds(p: f32) -> f32 {
 /// the chance `fit` gives a place, `later` than the first or not
 fn chance(fit: &Fit, copy: f32, guess: f32, later: bool) -> f32 {
     let x = fit[0] + fit[1] * copy + fit[2] * guess + if later { fit[3] } else { 0.0 };
-    1.0 / (1.0 + (-x).exp())
+    logistic(x)
 }
 
 impl Default for Drafter {
@@ -113,7 +130,7 @@ impl Default for Drafter {
         // (every rate begins as if a few such drafts had been seen)
         let rates = std::array::from_fn(|l| std::array::from_fn(|a| (4.0 * (RIGHT[l] * AGREE[a]).min(0.97), 4.0)));
         let guesses = std::array::from_fn(|_| std::array::from_fn(|b| (2.0 * (if b > 0 { PROBS[b - 1] } else { 0.0 } + PROBS.get(b).unwrap_or(&1.0)), 4.0)));
-        Drafter { toks: vec![], head: vec![0; BUCKETS], prev: vec![], rates, guesses, asked: 0.06, worth: [0.05; 11], behind: vec![0.0; BUCKETS], skipped: 0, pace: 1.15, got: 0, called: false, copied: vec![], copies: 0.0, step: 0.0, cost: COST, open: Default::default(), out: vec![] }
+        Drafter { toks: vec![], head: vec![0; BUCKETS], prev: vec![], rates, guesses, asked: 0.06, worth: [0.05; 11], behind: vec![0.0; BUCKETS], skipped: 0, pace: 1.15, got: 0, called: false, copied: vec![], keys: None, copies: 0.0, step: 0.0, cost: COST, open: Default::default(), out: vec![] }
     }
 }
 
@@ -152,6 +169,11 @@ impl Drafter {
         self.toks.push(t);
         let i = self.toks.len() - 1;
         self.prev.push(std::mem::replace(&mut self.head[bucket(t)], i as u32 + 1));
+    }
+
+    /// Before `draft`: the keys of the next places' races, for a request that draws its tokens so (crate::noise)
+    pub fn race(&mut self, keys: Option<[u64; PASS_T - 1]>) {
+        self.keys = keys;
     }
 
     /// The tokens worth sending with the conversation's last one, for a pass of at most `most` tokens; empty: a step
@@ -226,7 +248,10 @@ impl Drafter {
             at = &mut at[..agree];
             let key = (LENGTHS.iter().filter(|&&l| top + j >= l).count(), agreement(agree, of));
             let (right, seen) = self.rates[key.0][key.1];
-            self.copied.push((t, Key::Copy(key.0, key.1), right / seen));
+            let rate = right / seen;
+            // the higher its noise, the likelier it wins
+            let rate = self.keys.map_or(rate, |k| logistic(TOLD[0] + TOLD[1] * odds(rate) + TOLD[2] * noise(k[j], t) + if j > 0 { TOLD[3] } else { 0.0 }));
+            self.copied.push((t, Key::Copy(key.0, key.1), rate));
         }
     }
 
@@ -239,6 +264,7 @@ impl Drafter {
         self.open.iter_mut().for_each(Vec::clear);
         // (places up to which the sources say the same)
         let mut same = 0;
+        let (shared, alone) = if self.keys.is_some() { (&RACED.0, &RACED.1) } else { (&SHARED, &ALONE) };
         for j in 0..most.clamp(1, PASS_T) - 1 {
             let copy = self.copied.get(j).map(|&(t, key, rate)| (t, key, odds(rate)));
             let guess = guesses.get(j).map(|&(t, p)| {
@@ -249,10 +275,10 @@ impl Drafter {
             let fits = match (copy, guess) {
                 (Some(c), Some(g)) if same == j && c.0 == g.0 => {
                     same += 1;
-                    [&SHARED[0]; 2]
+                    [&shared[0]; 2]
                 }
-                (Some(_), Some(_)) if same == j => [&SHARED[1], &SHARED[2]],
-                _ => [&ALONE[0], &ALONE[1]],
+                (Some(_), Some(_)) if same == j => [&shared[1], &shared[2]],
+                _ => [&alone[0], &alone[1]],
             };
             let odds = [copy, guess].map(|x| x.map_or(0.0, |x| x.2));
             for (w, x) in [copy, guess].into_iter().enumerate() {
@@ -288,6 +314,9 @@ impl Drafter {
 
     /// After `draft`: whether to ask a draft model as well
     pub fn ask(&mut self) -> bool {
+        if self.keys.is_some() && self.copied.len() == PASS_T - 1 && self.copied.iter().all(|c| c.2 >= SURE) {
+            return false;
+        }
         let (w, b) = self.here();
         if self.worth[w] + self.behind[b] > -LOSS {
             return true;
@@ -461,6 +490,27 @@ mod tests {
         assert_eq!(drafts(&mut d, 0.65), [10]);
         d.sync(&[3, 5, 10, 7, 5, 10, 9, BUCKETS as u32 + 5]);
         assert!(drafts(&mut d, 0.95).is_empty());
+    }
+
+    #[test]
+    fn known_races_judge_copies() {
+        // (4, 5, 6 were copied; keys whose noise favours them all, and keys under which they lose)
+        let lift = |up: f32| (0..).map(|k| crate::noise::row_key(k, 0)).find(|&k| [4, 5, 6].iter().all(|&t| up * noise(k, t) > 0.8)).unwrap();
+        let mut d = Drafter::default();
+        let text = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3];
+        d.sync(&text);
+        d.race(Some([lift(1.0); 3]));
+        assert_eq!(drafts(&mut d, 0.62), [4]);
+        d.race(Some([lift(-1.0); 3]));
+        assert!(drafts(&mut d, 0.62).is_empty());
+        assert!(d.ask());
+        // sure of them all, it needs no draft model
+        d.race(Some([lift(1.0); 3]));
+        assert_eq!(drafts(&mut d, 0.99), [4, 5, 6]);
+        assert!(!d.ask());
+        d.race(None);
+        assert_eq!(drafts(&mut d, 0.99), [4, 5, 6]);
+        assert!(d.ask());
     }
 
     #[test]

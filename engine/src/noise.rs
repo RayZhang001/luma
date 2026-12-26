@@ -14,6 +14,16 @@ pub enum Draw {
     Race(u64),
 }
 
+/// The keys, if the draws are races
+pub fn keys<const N: usize>(draws: [Draw; N]) -> Option<[u64; N]> {
+    let mut k = [0; N];
+    for (k, d) in k.iter_mut().zip(draws) {
+        let Draw::Race(x) = d else { return None };
+        *k = x;
+    }
+    Some(k)
+}
+
 /// LUMA_GUMBEL (default on, 0 off): requests that sample from the whole vocabulary draw by a race
 pub fn on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_GUMBEL").is_ok_and(|v| v == "0"));

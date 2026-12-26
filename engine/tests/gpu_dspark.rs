@@ -269,3 +269,63 @@ fn router_and_picks() {
         }
     }
 }
+
+#[test]
+fn races() {
+    use luma::gpumodel::dspark::RACE_FIT;
+    use luma::noise::{noise, row_key};
+    let Some((g, [blocks, pick])) = gpu(["ds_race_blocks", "ds_race_pick"]) else { return };
+    let mut r = Rng(0xfeed_beef_cafe_f00d);
+    let bf = |v: &[f32]| -> Vec<half::bf16> { v.iter().map(|&x| half::bf16::from_f32(x)).collect() };
+    let fit = g.upload(RACE_FIT.as_flattened()).unwrap();
+    let host = HostBuf::new(64).unwrap();
+    let (mut other, mut likeliest) = (0, 0);
+    for round in 0..240u64 {
+        let (v, prev, j) = ([64usize, 1000, 32768][round as usize % 3], 4i32, round as usize / 3 % 3);
+        let (inv_t, key) = ([1.0f32, 1.25][round as usize % 2], row_key(11, round));
+        let (mh, me) = (bf(&r.vec(v * 256)), bf(&r.vec(7 * 256)));
+        // ids out of order, as words of the conversation leave them; a few tokens stand out
+        let ids: Vec<i32> = (0..v as i32).map(|x| if x % 5 == 0 { 120_000 - x } else { 3 * x + 1 }).collect();
+        let bias = mv(&mh.iter().map(|x| x.to_f32()).collect::<Vec<_>>(), &me[4 * 256..5 * 256].iter().map(|x| x.to_f32()).collect::<Vec<_>>());
+        let mut want: Vec<f32> = r.vec(v).iter().map(|x| 0.3 * x).collect();
+        for k in 0..4 {
+            want[r.n(v as u64) as usize] = 9.0 + 3.0 * r.f() - k as f32;
+        }
+        let logits: Vec<f32> = want.iter().zip(&bias).map(|(w, b)| w - b).collect();
+        let (mb, eb, ib, lb, pb) = (g.upload(&mh).unwrap(), g.upload(&me).unwrap(), g.upload(&ids).unwrap(), g.upload(&logits).unwrap(), g.upload(&[prev]).unwrap());
+        let n = v.div_ceil(64);
+        let part = g.alloc_zeroed(n * 32).unwrap();
+        g.launch(blocks, (n as u32, 1, 1), 256, 0, &[Arg::P(lb.ptr), Arg::P(mb.ptr), Arg::P(eb.ptr), Arg::P(pb.ptr), Arg::P(ib.ptr), Arg::F(inv_t), Arg::P(key), Arg::P(part.ptr), i(v)]).unwrap();
+        g.launch(pick, (1, 1, 1), 1024, 0, &[Arg::P(part.ptr), Arg::P(ib.ptr), i(n), Arg::P(key), Arg::P(fit.ptr + (j * 64) as u64), Arg::P(pb.ptr), Arg::P(host.dev_ptr(&g).unwrap())]).unwrap();
+        g.sync().unwrap();
+        // the same on the CPU
+        let val: Vec<f32> = want.iter().map(|x| x * inv_t).collect();
+        let z: Vec<f32> = val.iter().zip(&ids).map(|(x, &t)| 0.85 * x + noise(key, t as u32)).collect();
+        let best = |v: &[f32], but: usize| (0..v.len()).filter(|&k| k != but).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+        let (win, top) = (best(&z, usize::MAX), best(&val, usize::MAX));
+        let second = z[best(&z, win)];
+        let sum: f64 = val.iter().map(|x| ((x - val[top]) as f64).exp()).sum();
+        let p = |k: usize| (((val[k] - val[top]) as f64).exp() / sum) as f32;
+        let squares: f32 = (0..v).map(|k| p(k) * p(k)).sum();
+        let f = &RACE_FIT[j];
+        let open = (1.001 - squares.min(1.0)).ln();
+        let odds = |p: f32| { let p = p.clamp(1e-6, 1.0 - 1e-6); (p / (1.0 - p)).ln().clamp(-9.0, 9.0) };
+        let y = |f: &[f32], d: f32, k: usize| { let (t, o) = ((0.5 * d).tanh(), odds(p(k))); f[0] + f[1] * t + f[2] * d + open * (f[3] + f[4] * t) + o * (f[5] + f[6] * t) + if f.len() == 9 && win == top { f[7] + f[8] * t } else { 0.0 } };
+        let (a, b) = (y(&f[..9], (z[win] - second).min(8.0), win), if win == top { f32::MIN } else { y(&f[9..], (z[top] - z[win]).max(-8.0), top) });
+        let (h, x) = (host.as_slice::<i32>(), host.as_slice::<f32>());
+        let what = format!("round {round}: {:?} {:?}", &h[..3], &x[..8]);
+        // (values from the CPU are off by some 1e-4: a race or a choice that close may go either way)
+        assert!(h[2] == ids[win] || z[win] - second < 1e-2, "{what}, winner {}", ids[win]);
+        if h[2] != ids[win] {
+            continue;
+        }
+        near(&x[3..8], &[z[win], second, p(win), p(top), squares], 1e-2, &what);
+        let (at, y) = if b > a { (top, b) } else { (win, a) };
+        if (a - b).abs() > 1e-2 {
+            assert_eq!((h[0], g.download::<i32>(pb.ptr, 1).unwrap()[0]), (ids[at], at as i32), "{what}");
+        }
+        assert!((x[1] - 1.0 / (1.0 + (-y).exp())).abs() < 1e-2, "{what}, chance of {y}");
+        (other, likeliest) = (other + (win != top) as usize, likeliest + (b > a) as usize);
+    }
+    assert!(other > 20 && likeliest > 0, "{other} winners were not the likeliest, {likeliest} of them given up for it");
+}

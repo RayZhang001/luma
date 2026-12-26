@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "pdl.cuh"
+#include "noise.cuh"
 
 // (2m) of an MXFP4 value (0 1 2 3 4 6 8 12, sign in bit 7: mxfp4_codes_f32's int8 codes), four a word -> E2M1 nibbles in the
 // low halves of the bytes
@@ -720,6 +721,144 @@ extern "C" __global__ void ds_pick(const float *part, const int *ids, int n, int
   *next = id;
   host[0] = ids[id];
   ((float *)host)[1] = 1.f / s;
+}
+// ds_pick_blocks and ds_pick for a request that draws by races (noise.cuh). The guess is the winner of the race over the draft
+// model's own logits, or its likeliest token where that is the surer one: the target runs the same race over logits near these.
+#define DS_RACE_PULL .85f  // the draft model's logits count this much in its races: they are too sure of themselves
+// a leader and the runner-up's level; `b`'s tokens are others than `a`'s
+struct DsRace {
+  float z, z2, v;
+  int id;
+};
+__device__ __forceinline__ void ds_race_join(DsRace &a, const DsRace &b) {
+  const bool other = b.z > a.z || (b.z == a.z && b.id < a.id);
+  const float lost = other ? max(a.z, b.z2) : max(b.z, a.z2);
+  if (other) a.z = b.z, a.v = b.v, a.id = b.id;
+  a.z2 = max(lost, other ? a.z2 : b.z2);
+}
+template <int LANES>
+__device__ __forceinline__ void ds_race_warp(DsRace &a) {
+#pragma unroll
+  for (int o = LANES / 2; o; o >>= 1) {
+    const DsRace b = {__shfl_xor_sync(0xffffffffu, a.z, o), __shfl_xor_sync(0xffffffffu, a.z2, o), __shfl_xor_sync(0xffffffffu, a.v, o), __shfl_xor_sync(0xffffffffu, a.id, o)};
+    ds_race_join(a, b);
+  }
+}
+struct DsRacePart {
+  float m, s, s2;  // the largest value (logit x inv_t), the sums of exp(value - m) and of its square
+  int top;
+  DsRace r;
+};
+// a block's 64 ids. Grid ceil(V / 64), block 256
+extern "C" __global__ void ds_race_blocks(const float *logits, const __nv_bfloat16 *mh, const __nv_bfloat16 *me, const int *prev, const int *ids, float inv_t, uint64_t key,
+                                          DsRacePart *part, int V) {
+  pdl_entry();
+  __shared__ DsRacePart sh[8];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, b0 = blockIdx.x * 64 + warp * 8;
+  const __nv_bfloat16 *e = me + (size_t)*prev * 256 + lane * 8;
+  float ev[8], v[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++) ev[i] = __bfloat162float(e[i]);
+#pragma unroll
+  for (int n = 0; n < 8; n++) {
+    float s = 0.f;
+    if (b0 + n < V) {
+      const uint4 w = *(const uint4 *)(mh + (size_t)(b0 + n) * 256 + lane * 8);
+      const unsigned x[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+      for (int i = 0; i < 4; i++) s += __uint_as_float(x[i] << 16) * ev[2 * i] + __uint_as_float(x[i] & 0xffff0000u) * ev[2 * i + 1];
+      if (lane == 0) s += logits[b0 + n];
+    } else {
+      s = -INFINITY;
+    }
+    v[n] = s;
+  }
+  DsRacePart p = {-INFINITY, 0.f, 0.f, b0};
+#pragma unroll
+  for (int n = 0; n < 8; n++) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1) v[n] += __shfl_xor_sync(0xffffffffu, v[n], i);
+    v[n] *= inv_t;
+    if (v[n] > p.m) p.m = v[n], p.top = b0 + n;
+  }
+#pragma unroll
+  for (int n = 0; n < 8; n++) {
+    const float x = expf(v[n] - p.m);
+    p.s += x, p.s2 += x * x;
+  }
+  // (every lane has all eight values: lanes 0-7 take one each)
+  const int n = lane & 7, id = b0 + n;
+  p.r = {-INFINITY, -INFINITY, -INFINITY, id};
+  if (id < V) p.r.v = v[n], p.r.z = DS_RACE_PULL * v[n] + race_noise(key, ids[id]);
+  ds_race_warp<8>(p.r);
+  if (lane == 0) sh[warp] = p;
+  __syncthreads();
+  if (threadIdx.x) return;
+  p = sh[0];
+#pragma unroll
+  for (int i = 1; i < 8; i++) {
+    const DsRacePart &q = sh[i];
+    const float m = max(p.m, q.m), a = expf(p.m - m), b = expf(q.m - m);
+    p.s = p.s * a + (q.m > -INFINITY ? q.s * b : 0.f), p.s2 = p.s2 * a * a + (q.m > -INFINITY ? q.s2 * b * b : 0.f);
+    if (q.m > p.m) p.m = q.m, p.top = q.top;
+    ds_race_join(p.r, q.r);
+  }
+  part[blockIdx.x] = p;
+}
+__device__ __forceinline__ float ds_odds(float p) {
+  p = min(max(p, 1e-6f), 1.f - 1e-6f);
+  return min(max(logf(p / (1.f - p)), -9.f), 9.f);
+}
+// Of the n blocks: the guess's id in the draft vocabulary to *next, to host[0] its token, to host[1] the chance that the target
+// picks it: logistic in its lead t = tanh(lead / 2) and the lead, how open the place is (L), its own odds o, by `fit`: 9 numbers for
+// the winner (1, t, lead, L, L t, o, o t, whether it is the likeliest too, that x t), 7 for the likeliest token where another wins.
+// host[2..7]: the winner's token, its and the runner-up's level, its probability, the likeliest token's, the sum of squares.
+// Grid 1, block 1024, n <= 1024
+extern "C" __global__ void ds_race_pick(const DsRacePart *part, const int *ids, int n, uint64_t key, const float *fit, int *next, int *host) {
+  pdl_entry();
+  __shared__ DsRace sr[32];
+  __shared__ float sm[32], ss[32], sq[32];
+  __shared__ int sa[32];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  DsRacePart p = {-INFINITY, 0.f, 0.f, 0x7fffffff, {-INFINITY, -INFINITY, -INFINITY, 0x7fffffff}};
+  if (threadIdx.x < n) p = part[threadIdx.x];
+  float m = p.m;
+  int top = p.top;
+#define DS_BEST(om, oid) { const float o = om; const int oi = oid; if (o > m || (o == m && oi < top)) m = o, top = oi; }
+#pragma unroll
+  for (int i = 16; i; i >>= 1) DS_BEST(__shfl_xor_sync(0xffffffffu, m, i), __shfl_xor_sync(0xffffffffu, top, i))
+  ds_race_warp<32>(p.r);
+  if (lane == 0) sm[warp] = m, sa[warp] = top, sr[warp] = p.r;
+  __syncthreads();
+  m = sm[lane], top = sa[lane];
+  DsRace r = sr[lane];
+#pragma unroll
+  for (int i = 16; i; i >>= 1) DS_BEST(__shfl_xor_sync(0xffffffffu, m, i), __shfl_xor_sync(0xffffffffu, top, i))
+#undef DS_BEST
+  ds_race_warp<32>(r);
+  const float x = p.m > -INFINITY ? expf(p.m - m) : 0.f;
+  float s = p.s * x, s2 = p.s2 * x * x;
+#pragma unroll
+  for (int i = 16; i; i >>= 1) s += __shfl_xor_sync(0xffffffffu, s, i), s2 += __shfl_xor_sync(0xffffffffu, s2, i);
+  if (lane == 0) ss[warp] = s, sq[warp] = s2;
+  __syncthreads();
+  if (threadIdx.x) return;
+  s = s2 = 0.f;
+  for (int i = 0; i < 32; i++) s += ss[i], s2 += sq[i];
+  s2 /= s * s;
+  const float L = logf(1.001f - min(s2, 1.f)), pw = expf(r.v - m) / s, pt = 1.f / s, one = r.id == top ? 1.f : 0.f;
+  float d = min(r.z - r.z2, 8.f), t = tanhf(.5f * d), o = ds_odds(pw);
+  float y = fit[0] + fit[1] * t + fit[2] * d + L * (fit[3] + fit[4] * t) + o * (fit[5] + fit[6] * t) + one * (fit[7] + fit[8] * t);
+  int at = r.id;
+  if (r.id != top) {
+    d = max(DS_RACE_PULL * m + race_noise(key, ids[top]) - r.z, -8.f), t = tanhf(.5f * d), o = ds_odds(pt);
+    const float w = fit[9] + fit[10] * t + fit[11] * d + L * (fit[12] + fit[13] * t) + o * (fit[14] + fit[15] * t);
+    if (w > y) y = w, at = top;
+  }
+  *next = at;
+  float *h = (float *)host;
+  host[0] = ids[at], h[1] = 1.f / (1.f + expf(-y));
+  host[2] = ids[r.id], h[3] = r.z, h[4] = r.z2, h[5] = pw, h[6] = pt, h[7] = s2;
 }
 // how the draft vocabulary's values `val` lie around the token *at picked from them, in shares of its probability: a block's part of the
 // probability of the tokens with lower ids, and of the sum of squared probabilities, to out[2 block]. Grid 8, block 1024

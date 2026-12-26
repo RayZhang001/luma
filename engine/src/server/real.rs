@@ -32,7 +32,7 @@ use super::metrics::{CacheEntry, CacheView, DiskCacheView, EngineView, ExpertHom
 use super::prefix::{self, Grid, Point, Resume, View};
 use super::sample::Picker;
 use crate::gpumodel::{GpuModel, Mark, PASS_T, Parked, Placement, RowPost, Snapshot, VisionWeights, dspark};
-use crate::noise::Draw;
+use crate::noise::{self, Draw};
 use crate::model::Model;
 // the generate callback (engine.rs) and the disk tier
 use super::engine::Emit;
@@ -1036,13 +1036,16 @@ impl Engine for Real {
                 // the last token and the drafts behind it
                 let (mut toks, mut n) = ([0; PASS_T], 1);
                 if let (Some(prev), Some(d)) = (step_tok, self.drafter.as_mut()) {
+                    // the request's next draws are known: they tell how sure a copied token or a guess is
+                    let draws = pick.coming_draws::<{ dspark::GUESSES }>();
+                    let keys = noise::keys(draws);
+                    d.race(keys);
                     d.draft(most);
                     if self.gm.has_dspark() && most > 1 && d.ask() {
-                        match self.gm.guess(prev) {
+                        match self.gm.guess(prev, keys.map(|k| (inv_t as f32, k))) {
                             Ok(Some(g)) => {
                                 asked += 1;
-                                // the request's next draws are known: they tell more than the draft model's probabilities alone
-                                let u = (use_sample_full && inv_t == 1.0).then(|| pick.coming_draws::<{ dspark::GUESSES }>());
+                                let u = (use_sample_full && inv_t == 1.0).then_some(draws);
                                 let g: [_; dspark::GUESSES] = std::array::from_fn(|j| (g[j].tok, if let Some(Draw::At(u)) = u.map(|u| u[j]) { g[j].drawn(j, u) } else { g[j].p }));
                                 d.guessed(most, &g, t_it.elapsed().as_secs_f32() * 1e3);
                                 t_it = Instant::now();

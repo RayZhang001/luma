@@ -27,6 +27,18 @@ const PICKS: usize = 64;
 /// where `host` takes ds_below's sums, in f32, and how many a guess has
 const BELOW: usize = 512;
 const SUMS: usize = 16;
+/// f32s of a block of ds_race_blocks; where `host` takes ds_race_pick's results, and how many a guess has
+const RACE_PART: usize = 8;
+const RACED: usize = BELOW + GUESSES * SUMS;
+const RACE_OUT: usize = 8;
+/// ds_race_pick's constants by place, fitted to where the target's races went: the chance that the draft model's own
+/// winner wins there too, then that its likeliest token does where another one won here
+#[rustfmt::skip]
+pub const RACE_FIT: [[f32; 16]; GUESSES] = [
+    [-0.808, 0.974, 0.376, -0.218, 0.009, 0.106, -0.046, 0.204, -0.031, -0.677, 1.034, 0.267, -0.159, -0.619, 0.285, -0.610],
+    [-1.148, 0.564, 0.292, -0.317, -0.045, 0.107, -0.083, 0.151, 0.107, -1.043, 0.533, 0.180, -0.231, -0.603, 0.349, -0.472],
+    [-1.389, 0.344, 0.234, -0.392, -0.076, 0.140, -0.164, 0.226, 0.175, -1.227, 0.148, 0.183, -0.323, -0.634, 0.317, -0.472],
+];
 
 /// `words.safetensors` beside the pack: every token's rows of `head` and `markov_head`. With it the draft vocabulary follows the
 /// conversation (`Dspark::words`).
@@ -127,6 +139,8 @@ pub(super) struct Dspark {
     pick: Buf,
     /// f32 [v]: what the last guess was picked from
     val: Buf,
+    /// `RACE_FIT`
+    race_fit: Buf,
     /// LUMA_DSPARK_COUNTS: the file, the picks it had at load, those since (u32 [stage][EXPERTS]), the calls
     counts: Option<(std::path::PathBuf, Vec<u64>, Buf)>,
     calls: usize,
@@ -142,7 +156,7 @@ pub(super) struct Dspark {
     prof: std::cell::RefCell<Option<HashMap<(&'static str, (u32, u32, u32)), (f64, usize)>>>,
 }
 
-/// A guess at a token and the probability the draft model gives it
+/// A guess at a token and the probability the draft model gives it; in a race, the chance that it wins the target's
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guess {
     pub tok: u32,
@@ -172,6 +186,9 @@ impl Guess {
     }
 }
 
+/// 1 / temperature and the places' keys (`noise::row_key`)
+pub type Race = Option<(f32, [u64; GUESSES])>;
+
 fn i(v: usize) -> Arg {
     Arg::I(v as i32)
 }
@@ -184,7 +201,7 @@ impl Dspark {
     /// `noise`: the embedding of the token that stands for one to be guessed. None: this GPU has no FP4 tensor cores
     pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Option<Dspark>> {
         let mut k = HashMap::new();
-        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_route_plan", "ds_gate_up", "ds_gate_up_dedup", "ds_glu", "ds_down", "ds_down_dedup", "ds_down_add", "ds_pick_blocks", "ds_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
+        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_route_plan", "ds_gate_up", "ds_gate_up_dedup", "ds_glu", "ds_down", "ds_down_dedup", "ds_down_add", "ds_pick_blocks", "ds_pick", "ds_race_blocks", "ds_race_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
             let Some(f) = g.kernel_120a(n)? else { return Ok(None) };
             k.insert(n, f);
         }
@@ -316,8 +333,9 @@ impl Dspark {
             qs: fz(ROWS * HEADS * HD)?,
             sel: fz(ROWS * 3 + 32)?,
             wts: fz(ROWS * 3)?,
-            pick: fz(4 * v.div_ceil(PICKS) + 4)?,
+            pick: fz(RACE_PART * v.div_ceil(PICKS) + 4)?,
             val: fz(v)?,
+            race_fit: g.upload(RACE_FIT.as_flattened())?,
             counts,
             calls: 0,
             fork: g.event()?,
@@ -533,13 +551,14 @@ impl Dspark {
     }
 
     /// Guesses at the `GUESSES` tokens after `next`, the one at position `pos` (which the target has not read), whose
-    /// embedding `embed` writes. None: too little of the text before it is known.
-    pub(super) fn draft(&mut self, g: &Gpu, pos: usize, next: u32, embed: impl FnOnce(&mut [f32])) -> Result<Option<[Guess; GUESSES]>> {
+    /// embedding `embed` writes. `race`: 1 / temperature and the keys of their races, if they are drawn so. None: too little of the
+    /// text before it is known.
+    pub(super) fn draft(&mut self, g: &Gpu, pos: usize, next: u32, race: Race, embed: impl FnOnce(&mut [f32])) -> Result<Option<[Guess; GUESSES]>> {
         if self.next + self.kept != pos || pos == self.base {
             return Ok(None);
         }
         self.flush(g)?;
-        self.enqueue(g, next, embed)?;
+        self.enqueue(g, next, race, embed)?;
         g.sync()?;
         self.calls += 1;
         if self.calls % COUNT_EVERY == 0 {
@@ -547,6 +566,10 @@ impl Dspark {
         }
         let (h, f) = (self.host.as_slice::<u32>(), self.host.as_slice::<f32>());
         Ok(Some(std::array::from_fn(|j| {
+            if race.is_some() {
+                let at = RACED + j * RACE_OUT;
+                return Guess { tok: h[at], p: f[at + 1], below: 0.0, squares: 0.0 };
+            }
             let (p, s) = (f[2 * j + 1], &f[BELOW + j * SUMS..][..SUMS]);
             let sum = |k: usize| s.iter().skip(k).step_by(2).sum::<f32>();
             Guess { tok: h[2 * j], p, below: sum(0) * p, squares: sum(1) * p * p }
@@ -567,7 +590,7 @@ impl Dspark {
         Ok(())
     }
 
-    fn enqueue(&mut self, g: &Gpu, next: u32, embed: impl FnOnce(&mut [f32])) -> Result<()> {
+    fn enqueue(&mut self, g: &Gpu, next: u32, race: Race, embed: impl FnOnce(&mut [f32])) -> Result<()> {
         let (d, t, tu, pos) = (self.d, GUESSES, GUESSES as u32, self.next);
         // (the last call's copies are done: it ended in a sync)
         let m = &self.markov_host[next as usize * RANK..(next as usize + 1) * RANK];
@@ -575,7 +598,7 @@ impl Dspark {
         embed(&mut self.host.as_mut_slice::<f32>()[1024..1024 + d]);
         // a guess's row of `markov` (its id in the draft vocabulary) behind the blocks' results: first the newest token's, row v
         let n = self.v.div_ceil(PICKS);
-        let prev = self.pick.ptr + (16 * n) as u64;
+        let prev = self.pick.ptr + (4 * RACE_PART * n) as u64;
         self.host.as_mut_slice::<i32>()[2 * GUESSES] = self.v as i32;
         // (read by a kernel: copies would queue for the copy engine behind the experts' uploads)
         let host = |b: usize| Arg::P(self.host_dev + b as u64);
@@ -658,7 +681,12 @@ impl Dspark {
         }
         self.slices(g, self.x.ptr, d, d, t)?;
         self.gemv(g, &self.head, q, s, self.y.ptr, t, d, self.v)?;
-        if fast {
+        if let Some((inv_t, keys)) = race {
+            for (j, &key) in keys.iter().enumerate() {
+                self.go(g, "ds_race_blocks", (n as u32, 1, 1), 256, 0, &[at(&self.y, j * self.v * 4), Arg::P(self.markov_head.ptr), Arg::P(self.markov.ptr), Arg::P(prev), Arg::P(self.ids.ptr), Arg::F(inv_t), Arg::P(key), Arg::P(self.pick.ptr), i(self.v)])?;
+                self.go(g, "ds_race_pick", (1, 1, 1), 1024, 0, &[Arg::P(self.pick.ptr), Arg::P(self.ids.ptr), i(n), Arg::P(key), at(&self.race_fit, j * 16 * 4), Arg::P(prev), Arg::P(self.host_dev + ((RACED + j * RACE_OUT) * 4) as u64)])?;
+            }
+        } else if fast {
             for j in 0..t {
                 let p_in = prev + (4 * j) as u64;
                 let p_out = prev + (4 * (j + 1)) as u64;
@@ -745,7 +773,7 @@ mod tests {
             n.room(&g, pos, 1).unwrap();
             g.htod_sync(n.dst(), &feats[(pos - first) * w..(pos - first + 1) * w]).unwrap();
             n.read(1);
-            let got = n.draft(&g, pos + 1, t, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
+            let got = n.draft(&g, pos + 1, t, None, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
             all.push(got.map(|x| (x.tok, x.p.to_bits())));
             if r < 4 {
                 let kv = g.download::<u16>(n.rings.ptr + ((pos % RING) * HD * 2) as u64, HD).unwrap();
@@ -778,7 +806,7 @@ mod tests {
             assert_eq!(n.done, n.kept + 3, "row {r} was not read ahead");
             n.read(3);
             n.keep(1, 3);
-            let got = n.draft(&g, pos + 1, t, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
+            let got = n.draft(&g, pos + 1, t, None, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
             assert_eq!(got.map(|x| (x.tok, x.p.to_bits())), all[r], "row {r} read ahead");
         }
         let t0 = std::time::Instant::now();
@@ -786,19 +814,25 @@ mod tests {
             let pos = 332 + 2 * k;
             n.room(&g, pos, 2).unwrap();
             n.read(2);
-            n.draft(&g, pos + 2, tok[k % 32], |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
+            n.draft(&g, pos + 2, tok[k % 32], None, |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
         }
         println!("two rows read and a draft: {:.3} ms", t0.elapsed().as_secs_f64() / 300.0 * 1e3);
         let t0 = std::time::Instant::now();
         for k in 0..300 {
-            n.enqueue(&g, tok[k % 32], |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
+            n.enqueue(&g, tok[k % 32], None, |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
             g.sync().unwrap();
         }
         println!("a draft alone: {:.3} ms", t0.elapsed().as_secs_f64() / 300.0 * 1e3);
+        let t0 = std::time::Instant::now();
+        for k in 0..300 {
+            n.enqueue(&g, tok[k % 32], Some((1.0, [k as u64, 1, 2])), |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
+            g.sync().unwrap();
+        }
+        println!("a draft by races alone: {:.3} ms", t0.elapsed().as_secs_f64() / 300.0 * 1e3);
         let mut enq = 0f64;
         for k in 0..300 {
             let t0 = std::time::Instant::now();
-            n.enqueue(&g, tok[k % 32], |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
+            n.enqueue(&g, tok[k % 32], None, |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
             enq += t0.elapsed().as_secs_f64();
             g.sync().unwrap();
         }
@@ -811,7 +845,7 @@ mod tests {
         let empty = t0.elapsed().as_secs_f64() * 1e3;
         *n.prof.borrow_mut() = Some(HashMap::new());
         for k in 0..100 {
-            n.enqueue(&g, tok[k % 32], |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
+            n.enqueue(&g, tok[k % 32], None, |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
         }
         let mut rows: Vec<_> = n.prof.take().unwrap().into_iter().collect();
         rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));

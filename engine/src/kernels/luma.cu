@@ -9,6 +9,7 @@
 #define MAXT 8
 
 #include "pdl.cuh"
+#include "noise.cuh"
 
 // [qwen4-35b] Bytes [p, p + bytes) requested into L2 by the block's threads, one 128-byte line each in turn: called
 // before pdl_entry with data the previous kernels do not write (weights), it overlaps the next kernel's fetch with the
@@ -6610,6 +6611,55 @@ luma_sample_full_stage4(const float *__restrict__ logits, int vocab, const doubl
     }
   }
   sf_serial(logits, vocab, part_sum, part_last, mx, out_argmax, any_nf, nblocks, inv_t, row == 0 ? u0 : row == 1 ? u1 : row == 2 ? u2 : u3, out_res);
+}
+
+// A token drawn from each of gridDim.y rows of logits as a race (noise.cuh): the largest logit * inv_t + noise, ties to the
+// lowest id, NaN never, 0 where nothing can win. Stage 1: the best of a block's share of the ids; stage 2 (grid rows): of the
+// blocks', to out[2 row] = {token, whether any logit is not finite}.
+struct RaceBest {
+  float v;
+  int id, nf, pad;
+};
+__device__ __forceinline__ RaceBest race_block_best(RaceBest b, RaceBest *sh) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    const float v = __shfl_xor_sync(0xffffffffu, b.v, o);
+    const int id = __shfl_xor_sync(0xffffffffu, b.id, o);
+    if (v > b.v || (v == b.v && id < b.id)) b.v = v, b.id = id;
+  }
+  if (lane == 0) sh[warp] = b;
+  b.nf = __syncthreads_or(b.nf);
+  b.v = sh[0].v, b.id = sh[0].id;
+#pragma unroll
+  for (int i = 1; i < 8; i++)
+    if (sh[i].v > b.v || (sh[i].v == b.v && sh[i].id < b.id)) b.v = sh[i].v, b.id = sh[i].id;
+  return b;
+}
+extern "C" __global__ void __launch_bounds__(256)
+luma_race_blocks(const float *__restrict__ logits, int vocab, float inv_t, uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
+                 RaceBest *__restrict__ part) {
+  pdl_entry();
+  __shared__ RaceBest sh[8];
+  const int row = blockIdx.y, nb = gridDim.x, chunk = (vocab + nb - 1) / nb, start = blockIdx.x * chunk, end = min(start + chunk, vocab);
+  const uint64_t key = row == 0 ? k0 : row == 1 ? k1 : row == 2 ? k2 : k3;
+  logits += (size_t)row * vocab;
+  RaceBest b = {-INFINITY, 0x7fffffff, 0, 0};
+  for (int i = start + threadIdx.x; i < end; i += 256) {
+    const float l = logits[i], v = l * inv_t + race_noise(key, i);
+    b.nf |= !isfinite(l);
+    if (v > b.v) b.v = v, b.id = i;
+  }
+  b = race_block_best(b, sh);
+  if (threadIdx.x == 0) part[(size_t)row * nb + blockIdx.x] = b;
+}
+extern "C" __global__ void __launch_bounds__(256) luma_race(const RaceBest *__restrict__ part, int nb, int *__restrict__ out) {
+  pdl_entry();
+  __shared__ RaceBest sh[8];
+  RaceBest b = {-INFINITY, 0x7fffffff, 0, 0};
+  if (threadIdx.x < nb) b = part[(size_t)blockIdx.x * nb + threadIdx.x];
+  b = race_block_best(b, sh);
+  if (threadIdx.x == 0) out[2 * blockIdx.x] = b.v > -INFINITY ? b.id : 0, out[2 * blockIdx.x + 1] = b.nf ? 1 : 0;
 }
 
 extern "C" __global__ void __launch_bounds__(256)

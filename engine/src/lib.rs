@@ -28,6 +28,7 @@ pub mod handoff;
 #[cfg(feature = "cuda")]
 pub mod gpumodel;
 pub mod model;
+pub mod noise;
 pub mod numerics;
 pub mod q6;
 pub mod qwen;

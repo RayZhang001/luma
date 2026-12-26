@@ -1,6 +1,7 @@
 //! CPU token sampling on a logits vector: greedy at temperature 0, else temperature + top-p with a seeded RNG.
 
 use super::engine::GenParams;
+use crate::noise::{Draw, race, row_key};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{LazyLock, Mutex};
 
@@ -99,6 +100,8 @@ pub struct Picker {
     frequency: f32,
     /// the tokens picked so far and their counts (presence/frequency penalty), sorted by token ID
     counts: Vec<(u32, u32)>,
+    /// tokens are drawn by a race (crate::noise): the seed, the tokens drawn so far
+    race: Option<(u64, u64)>,
 }
 
 impl Picker {
@@ -110,11 +113,23 @@ impl Picker {
             presence: p.presence_penalty,
             frequency: p.frequency_penalty,
             counts: vec![],
+            race: None,
         }
+    }
+
+    /// From the first token on, a request that samples from the whole vocabulary draws by races (LUMA_GUMBEL)
+    pub fn racing(mut self) -> Self {
+        self.race = (crate::noise::on() && self.can_use_gpu_sample_full()).then_some((self.sampler.rng.0, 0));
+        self
     }
 
     /// The next token from `logits` (the penalties and the top-k cut are applied in place).
     pub fn pick(&mut self, logits: &mut [f32]) -> u32 {
+        if self.race.is_some()
+            && let Draw::Race(key) = self.next_draw()
+        {
+            return race(logits, (1.0 / self.sampler.temperature as f64) as f32, key);
+        }
         if let Some(h) = &self.hes {
             for &i in h.ids.iter() {
                 if let Some(l) = logits.get_mut(i as usize) {
@@ -255,14 +270,24 @@ impl Picker {
         self.sampler.temperature
     }
 
-    pub fn next_f64(&mut self) -> f64 {
-        self.sampler.rng.next_f64()
+    /// The next token's draw, for a sampler elsewhere (`sample_rows` on the GPU)
+    pub fn next_draw(&mut self) -> Draw {
+        match &mut self.race {
+            Some((seed, n)) => {
+                *n += 1;
+                Draw::Race(row_key(*seed, *n - 1))
+            }
+            None => Draw::At(self.sampler.rng.next_f64()),
+        }
     }
 
     /// The draws the next picks will make, without making them
-    pub fn coming_draws<const N: usize>(&self) -> [f64; N] {
+    pub fn coming_draws<const N: usize>(&self) -> [Draw; N] {
         let mut r = self.sampler.rng.clone();
-        std::array::from_fn(|_| r.next_f64())
+        std::array::from_fn(|j| match self.race {
+            Some((seed, n)) => Draw::Race(row_key(seed, n + j as u64)),
+            None => Draw::At(r.next_f64()),
+        })
     }
 
     /// Whether GPU full-vocabulary categorical sampling (`step_sample_full`) applies:

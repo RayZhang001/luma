@@ -32,6 +32,7 @@ use super::metrics::{CacheEntry, CacheView, DiskCacheView, EngineView, ExpertHom
 use super::prefix::{self, Grid, Point, Resume, View};
 use super::sample::Picker;
 use crate::gpumodel::{GpuModel, Mark, PASS_T, Parked, Placement, RowPost, Snapshot, VisionWeights, dspark};
+use crate::noise::Draw;
 use crate::model::Model;
 // the generate callback (engine.rs) and the disk tier
 use super::engine::Emit;
@@ -997,7 +998,7 @@ impl Engine for Real {
         self.log_prof("prefill", prompt.len() - start);
         let td = Instant::now();
         let busy0 = self.cpu_busy_ns.as_ref().map(|b| b.load(Relaxed));
-        let mut pick = Picker::new(p);
+        let mut pick = Picker::new(p).racing();
         let mut fin = Finish::Length;
         // logprobs read a copy of the logits taken before the sampler's penalties (only when asked)
         let want = out.wants_logits();
@@ -1042,7 +1043,7 @@ impl Engine for Real {
                                 asked += 1;
                                 // the request's next draws are known: they tell more than the draft model's probabilities alone
                                 let u = (use_sample_full && inv_t == 1.0).then(|| pick.coming_draws::<{ dspark::GUESSES }>());
-                                let g: [_; dspark::GUESSES] = std::array::from_fn(|j| (g[j].tok, u.map_or(g[j].p, |u| g[j].drawn(j, u[j]))));
+                                let g: [_; dspark::GUESSES] = std::array::from_fn(|j| (g[j].tok, if let Some(Draw::At(u)) = u.map(|u| u[j]) { g[j].drawn(j, u) } else { g[j].p }));
                                 d.guessed(most, &g, t_it.elapsed().as_secs_f32() * 1e3);
                                 t_it = Instant::now();
                             }
@@ -1065,7 +1066,7 @@ impl Engine for Real {
                     let next = loop {
                         let (tok, raw) = match post {
                             RowPost::Sample { .. } => {
-                                pick.next_f64();
+                                pick.next_draw();
                                 (self.gm.pass_sampled(keep), None)
                             }
                             RowPost::TopK { inv_t: None } => {
@@ -1129,8 +1130,8 @@ impl Engine for Real {
                         (pick.pick_topk(&tk.vals, &tk.ids), None)
                     }
                     Some(prev) if use_sample_full => {
-                        let u = pick.next_f64();
-                        let (tok, _nf) = match self.gm.step_sample_full(prev, inv_t, u) {
+                        let draw = pick.next_draw();
+                        let (tok, _nf) = match self.gm.step_sample_full(prev, inv_t, draw) {
                             Ok(r) => r,
                             Err(e) => return self.failed(e),
                         };
@@ -1189,7 +1190,7 @@ impl Engine for Real {
                         return self.failed(e);
                     }
                 } else if use_sample_full || use_topk_nucleus {
-                    if let Err(e) = self.gm.step_sample_full(last, 1.0, 0.0) {
+                    if let Err(e) = self.gm.step_sample_full(last, 1.0, Draw::At(0.0)) {
                         return self.failed(e);
                     }
                 } else if let Err(e) = self.gm.step_slice(last) {

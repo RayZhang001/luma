@@ -233,15 +233,15 @@ impl GpuModel<'_> {
     /// Feeds `tokens[0]` and as many of the drafts after it as may share its pass (up to the next switch-in of the lent
     /// tail or growth of the KV caches, which must fall between the same two tokens as step by step), and returns how
     /// many tokens that was. Row j's result, after tokens[..=j], is logits, a sample or top-K according to `post`;
-    /// `us[j]` is the uniform draw it samples with. `pass_commit` must follow. After an error the state is lost.
-    pub fn pass(&mut self, tokens: &[u32], post: RowPost, us: &[f64]) -> Result<usize> {
+    /// `draws[j]` is what it samples with. `pass_commit` must follow. After an error the state is lost.
+    pub fn pass(&mut self, tokens: &[u32], post: RowPost, draws: &[Draw]) -> Result<usize> {
         self.lend_poll()?;
         let t = tokens.len().min(self.pass_most()).min(self.lend_quiet() + 1);
         self.pass_rows = t;
         if t == 1 {
             self.step_enqueue_mode(tokens[0], match post {
                 RowPost::Logits => StepPost::FullLogits,
-                RowPost::Sample { inv_t } => StepPost::SampleFull { inv_t, u: us[0] },
+                RowPost::Sample { inv_t } => StepPost::SampleFull { inv_t, draw: draws[0] },
                 RowPost::TopK { inv_t: None } => StepPost::TopK128,
                 RowPost::TopK { inv_t: Some(inv_t) } => StepPost::TopK128Sum { inv_t },
             })?;
@@ -256,7 +256,7 @@ impl GpuModel<'_> {
         }
         let mut p = self.pass.take().expect("pass_most");
         self.pass_undo = Some(Undo { p0: self.pos, t, hist: self.engram_hist.len(), counts: self.layers.iter().map(|l| (l.n_comp, l.n_idx)).collect() });
-        let r = self.pass_run(&mut p, &tokens[..t], post, us);
+        let r = self.pass_run(&mut p, &tokens[..t], post, draws);
         self.pass = Some(p);
         match r {
             Ok(()) => Ok(t),
@@ -355,7 +355,7 @@ impl GpuModel<'_> {
         Ok(())
     }
 
-    fn pass_run(&mut self, p: &mut Pass, tokens: &[u32], post: RowPost, us: &[f64]) -> Result<()> {
+    fn pass_run(&mut self, p: &mut Pass, tokens: &[u32], post: RowPost, draws: &[Draw]) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
         let (t, p0, d, w) = (tokens.len(), self.pos, c.dim, c.window);
@@ -405,7 +405,7 @@ impl GpuModel<'_> {
         match post {
             RowPost::Logits => self.g.dtoh(p.host::<f32>(p.host.bytes / 4 - PASS_T * v, t * v), p.logits.ptr)?,
             RowPost::Sample { inv_t } => {
-                self.post_sample_full(p.logits.ptr, inv_t, &us[..t])?;
+                self.post_sample_full(p.logits.ptr, inv_t, &draws[..t])?;
             }
             RowPost::TopK { inv_t } => {
                 for j in 0..t {

@@ -4,6 +4,7 @@
 use crate::gguf::GType;
 use crate::gpu::{Arg, Buf, Gpu, Kernel};
 use crate::model::{Mat, Model, dot, matvec};
+use crate::noise::Draw;
 use crate::numerics::{round_bf16, silu};
 use anyhow::{Result, bail};
 
@@ -1049,7 +1050,7 @@ pub const KERNELS: &[&str] = &[
     // [DS-D33 / Strata #6779] LUMA_GPU_TOPK: GPU top-128 logits extraction + non-finite flag
     "luma_topk128_stage1", "luma_topk128_stage2",
     // LUMA_GPU_SAMPLE: GPU full categorical sampling + full-vocab exp-sum for top-p nucleus sampling
-    "luma_sample_full_stage1", "luma_sample_full_stage2", "luma_sample_full_stage3", "luma_sample_full_stage4",
+    "luma_sample_full_stage1", "luma_sample_full_stage2", "luma_sample_full_stage3", "luma_sample_full_stage4", "luma_race_blocks", "luma_race",
     "luma_sum_exp_stage1", "luma_sum_exp_stage2",
 ];
 
@@ -1113,7 +1114,7 @@ enum StepPost {
     FullLogits,
     TopK128,
     TopK128Sum { inv_t: f64 },
-    SampleFull { inv_t: f64, u: f64 },
+    SampleFull { inv_t: f64, draw: Draw },
 }
 
 fn f32buf(g: &Gpu, v: &[f32]) -> Result<Buf> {
@@ -4321,10 +4322,10 @@ impl<'m> GpuModel<'m> {
 
     /// One decode step performing full-vocabulary categorical sampling on GPU (`sample_rows`),
     /// downloading only 8 bytes (`[picked_tok, non_finite]`) instead of the full 517 KiB logits.
-    pub fn step_sample_full(&mut self, token: u32, inv_t: f64, u: f64) -> Result<(u32, bool)> {
+    pub fn step_sample_full(&mut self, token: u32, inv_t: f64, draw: Draw) -> Result<(u32, bool)> {
         let t_step = std::time::Instant::now();
         self.lend_poll()?;
-        let r = self.step_enqueue_mode(token, StepPost::SampleFull { inv_t, u }).and_then(|()| {
+        let r = self.step_enqueue_mode(token, StepPost::SampleFull { inv_t, draw }).and_then(|()| {
             // LUMA_LEND: the next batch of the tail's upload, while the step runs
             self.lend_feed()?;
             self.step_finish_sample_full_sync(token)
@@ -4911,7 +4912,7 @@ impl<'m> GpuModel<'m> {
                 let (ptr, words) = self.post_topk(self.logits.ptr, inv_t)?;
                 self.g.dtoh(&mut self.topk_host.as_mut_slice::<u32>()[..words], ptr)?;
             }
-            StepPost::SampleFull { inv_t, u } => self.post_sample_full(self.logits.ptr, inv_t, &[u])?,
+            StepPost::SampleFull { inv_t, draw } => self.post_sample_full(self.logits.ptr, inv_t, &[draw])?,
         }
         let c = &self.m.cfg;
         // the counters last: a step_end that fails leaves them for step_failed
@@ -4940,9 +4941,9 @@ impl<'m> GpuModel<'m> {
 
     /// LUMA_GPU_SAMPLE: full-vocab categorical sampling of the `us.len()` rows at `logits`, each row's `[tok, nf]` (8 B D2H)
     /// into its pair of topk_host; scratch: the idle `self.tmp` (1 MiB)
-    fn post_sample_full(&mut self, logits: u64, inv_t: f64, us: &[f64]) -> Result<()> {
-        let res = sample_rows(&self.g, |n| self.k[n], logits, self.m.cfg.vocab, inv_t, us, self.tmp.ptr)?;
-        self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[..2 * us.len()], res)
+    fn post_sample_full(&mut self, logits: u64, inv_t: f64, draws: &[Draw]) -> Result<()> {
+        let res = sample_rows(&self.g, |n| self.k[n], logits, self.m.cfg.vocab, inv_t, draws, self.tmp.ptr)?;
+        self.g.dtoh(&mut self.topk_host.as_mut_slice::<i32>()[..2 * draws.len()], res)
     }
 }
 
@@ -4950,20 +4951,28 @@ impl<'m> GpuModel<'m> {
 /// with a weight), one block's weights [2048] f64; then per row maximum, its id, non-finite mark, the draw's block (24 bytes), result
 const SF: (usize, usize, usize) = (256, 2048, pass::PASS_T);
 
-/// Draws a token from each of `us.len()` (<= PASS_T) rows of logits [vocab] at once, the weights exp(logit * inv_t), row r with
-/// us[r] in [0, 1): the device address of [rows][token, any logit not finite] i32
-fn sample_rows(g: &Gpu, k: impl Fn(&'static str) -> Kernel, logits: u64, vocab: usize, inv_t: f64, us: &[f64], scratch: u64) -> Result<u64> {
+/// Draws a token from each of `draws.len()` (<= PASS_T) rows of logits [vocab] at once, the weights exp(logit * inv_t), row r by
+/// draws[r] (all of one kind): the device address of [rows][token, any logit not finite] i32
+fn sample_rows(g: &Gpu, k: impl Fn(&'static str) -> Kernel, logits: u64, vocab: usize, inv_t: f64, draws: &[Draw], scratch: u64) -> Result<u64> {
     let (blks, chunk, t) = SF;
-    let (rows, n) = (us.len() as u32, vocab.div_ceil(chunk).max(1));
-    anyhow::ensure!((1..=t).contains(&us.len()) && n <= blks, "sampling {} rows of {vocab} logits", us.len());
+    let (rows, n) = (draws.len() as u32, vocab.div_ceil(chunk).max(1));
+    anyhow::ensure!((1..=t).contains(&draws.len()) && n <= blks, "sampling {} rows of {vocab} logits", draws.len());
     let (l, v, nb) = (Arg::P(logits), Arg::I(vocab as i32), Arg::I(n as i32));
+    if let Draw::Race(_) = draws[0] {
+        // (16 bytes a block)
+        let res = scratch + (t * blks * 16) as u64;
+        let key = |r: usize| Arg::P(draws.get(r).map_or(0, |d| if let Draw::Race(k) = d { *k } else { 0 }));
+        g.launch(k("luma_race_blocks"), (n as u32, rows, 1), 256, 0, &[l, v, Arg::F(inv_t as f32), key(0), key(1), key(2), key(3), Arg::P(scratch)])?;
+        g.launch(k("luma_race"), (rows, 1, 1), 256, 0, &[Arg::P(scratch), nb, Arg::P(res)])?;
+        return Ok(res);
+    }
     let sum = scratch;
     let max = sum + (t * blks * 8) as u64;
     let [id, nf, last, wts] = [1, 2, 3, 4].map(|i| Arg::P(max + (i * t * blks * 4) as u64));
     let out = max + (4 * t * blks * 4 + t * chunk * 8) as u64;
     let [mx, mid, mnf, pick] = [0, 1, 2, 4].map(|i| Arg::P(out + (i * t * 4) as u64));
     let res = out + (4 * t * 4 + t * 24) as u64;
-    let u = |r: usize| Arg::D(us.get(r).copied().unwrap_or(0.0));
+    let u = |r: usize| Arg::D(draws.get(r).map_or(0.0, |d| if let Draw::At(u) = d { *u } else { 0.0 }));
     let (sum, max) = (Arg::P(sum), Arg::P(max));
     g.launch(k("luma_sample_full_stage1"), (n as u32, rows, 1), 256, 0, &[l, v, max, id, nf])?;
     g.launch(k("luma_sample_full_stage2"), (n as u32, rows, 1), 256, 0, &[l, v, max, id, nf, nb, Arg::D(inv_t), sum, last, mx, mid, mnf])?;
@@ -5806,7 +5815,7 @@ mod tests {
 
         let run_sample_full = |logits: &[f32], inv_t: f64, u: f64| -> (u32, bool) {
             let d_logits = g.upload(logits).unwrap();
-            let out_res = sample_rows(&g, |n| g.kernel(n).unwrap(), d_logits.ptr, logits.len(), inv_t, &[u], scratch.ptr).unwrap();
+            let out_res = sample_rows(&g, |n| g.kernel(n).unwrap(), d_logits.ptr, logits.len(), inv_t, &[Draw::At(u)], scratch.ptr).unwrap();
             let res: Vec<i32> = g.download(out_res, 2).unwrap();
             (res[0] as u32, res[1] != 0)
         };
@@ -5973,7 +5982,7 @@ mod tests {
             let d = g.upload(&l).unwrap();
             let us: Vec<f64> = (0..t).map(|i| match round % 6 { 4 => (i * 16 + round / 6) as f64 / 64.0, 5 => (i * 1000 + round) as f64 / VOCAB as f64, _ => r.next_f64() }).collect();
             let inv_t = [1.0, 1.0 / 0.7, 2.5][round % 3];
-            let res = sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, inv_t, &us, scratch.ptr).unwrap();
+            let res = sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, inv_t, &us.iter().map(|&u| Draw::At(u)).collect::<Vec<_>>(), scratch.ptr).unwrap();
             let got: Vec<i32> = g.download(res, 2 * t).unwrap();
             let pick = res - (t * 24) as u64;
             for row in 0..t {
@@ -5987,13 +5996,59 @@ mod tests {
             assert_eq!(got, g.download::<i32>(res, 2 * t).unwrap(), "round {round}, draws {us:?}");
         }
         let d = g.upload(&(0..t * VOCAB).map(|_| (r.next_f64() as f32).ln() * -2.0).collect::<Vec<f32>>()).unwrap();
-        for rows in [1, t] {
+        for (rows, race) in [(1, false), (t, false), (1, true), (t, true)] {
             let t0 = std::time::Instant::now();
             for i in 0..500 {
-                sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, 1.0, &[i as f64 / 500.0; 4][..rows], scratch.ptr).unwrap();
+                let draw = if race { Draw::Race(i) } else { Draw::At(i as f64 / 500.0) };
+                sample_rows(&g, |n| g.kernel(n).unwrap(), d.ptr, VOCAB, 1.0, &[draw; 4][..rows], scratch.ptr).unwrap();
                 g.sync().unwrap();
             }
-            println!("{rows} rows drawn: {:.1} us", t0.elapsed().as_secs_f64() * 2e3);
+            println!("{rows} rows drawn{}: {:.1} us", if race { " by races" } else { "" }, t0.elapsed().as_secs_f64() * 2e3);
         }
+    }
+
+    /// Races on the GPU: noise.rs's winners, each row's alone or with others, and over many draws the softmax
+    #[test]
+    fn gpu_races_draw_from_the_softmax() {
+        use crate::noise::{noise, race, row_key, tests::{fits, shapes, softmax}};
+        let Ok(g) = Gpu::new(0) else { return };
+        let scratch = g.alloc_zeroed(1 << 20).unwrap();
+        let draw = |l: &Buf, vocab: usize, inv_t: f64, keys: &[u64]| -> Vec<i32> {
+            let keys: Vec<Draw> = keys.iter().map(|&k| Draw::Race(k)).collect();
+            let res = sample_rows(&g, |n| g.kernel(n).unwrap(), l.ptr, vocab, inv_t, &keys, scratch.ptr).unwrap();
+            g.download(res, 2 * keys.len()).unwrap()
+        };
+        for vocab in [5_003usize, 129_280] {
+            let all = shapes(vocab);
+            let rows: Vec<f32> = all[1..5].concat();
+            let four = g.upload(&rows).unwrap();
+            for i in 0..100u64 {
+                let (inv_t, keys) = ([1.0, 1.0 / 0.6][i as usize % 2], [0, 1, 2, 3].map(|j| row_key(5, i + j)));
+                let got = draw(&four, vocab, inv_t, &keys);
+                for (r, l) in all[1..5].iter().enumerate() {
+                    let one = g.upload(l).unwrap();
+                    assert_eq!(got[2 * r..2 * r + 2], draw(&one, vocab, inv_t, &keys[r..r + 1]), "row {r} alone");
+                    assert_eq!(got[2 * r + 1] != 0, has_non_finite(l));
+                    // (the logarithms may differ in their last bits: another winner must be as good)
+                    let (a, b) = (got[2 * r] as u32, race(l, inv_t as f32, keys[r]));
+                    let v = |t: u32| l[t as usize] * inv_t as f32 + noise(keys[r], t);
+                    assert!(a == b || (v(a) - v(b)).abs() < 1e-4, "row {r}: {a} at {}, {b} at {}", v(a), v(b));
+                }
+            }
+            for (k, l) in all.iter().enumerate() {
+                let four = g.upload(&[&l[..]; 4].concat()).unwrap();
+                let inv_t = [1.0, 0.8, 1.0 / 0.6][k % 3];
+                let mut seen = vec![0u64; vocab];
+                for i in 0..50_000u64 {
+                    draw(&four, vocab, inv_t, &[0, 1, 2, 3].map(|j| row_key(100 + k as u64, 4 * i + j))).iter().step_by(2).for_each(|&t| seen[t as usize] += 1);
+                }
+                fits(&seen, &softmax(l, inv_t)).unwrap_or_else(|e| panic!("vocabulary {vocab}, shape {k}: {e}"));
+            }
+        }
+        let no = g.upload(&vec![f32::NAN; 5000]).unwrap();
+        assert_eq!(draw(&no, 5000, 1.0, &[1]), [0, 1]);
+        let mut l = vec![1.0f32; 5000];
+        (l[2050], l[4000]) = (f32::INFINITY, f32::INFINITY);
+        assert_eq!(draw(&g.upload(&l).unwrap(), 5000, 1.0, &[1]), [2050, 1]);
     }
 }

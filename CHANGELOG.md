@@ -23,8 +23,8 @@ DeepSeek V4.1 Flash decodes faster with bit-identical outputs through concurrent
 
 | | v1.9.2 | v1.9.3 | |
 |---|---:|---:|---:|
-| DSpark draft call (3 tokens, standalone) | 0.635 ms | 0.560 ms | -11.8% |
-| DSpark draft call + 2 context rows | 0.664 ms | 0.605 ms | -8.9% |
+| DSpark draft call (3 tokens, standalone) | 0.621 ms | 0.560 ms | -9.8% |
+| DSpark draft call + 2 context rows | 0.662 ms | 0.605 ms | -8.6% |
 | Drafted decode (3 real conversations, 28,877 tokens, 3 rounds) | 113.3–127.9 tok/s | 114.7–128.9 tok/s | +0.5% to +1.2% |
 
 - DeepSeek decode, bit-exact:

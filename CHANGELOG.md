@@ -17,6 +17,26 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.4 - 2026-12-27
+
+DeepSeek V4.1 Flash decodes faster when it samples: the draft model knows the noise the sampler will draw with, so more of its guesses
+are the token drawn. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5), at temperature 1
+and `top_p` 1:
+
+| | v1.9.3 | v1.9.4 | |
+|---|---:|---:|---:|
+| Drafted decode (3 real conversations, 28,877 tokens, 3 seeds) | 120.0 tok/s | 121.7 tok/s | +1.3% |
+| Drawing a token on the GPU | 26.8 us | 10.9 us | -59% |
+
+- DeepSeek sampling, the same distribution (`LUMA_GUMBEL`, default on; `0` restores the earlier draw):
+  - Requests with `top_k` 0, `top_p` 1 and no penalties take the token with the largest logit / T plus Gumbel noise, which is exactly
+    a draw from the softmax. The noise is a hash of the seed, the token's place in the reply and its id.
+  - A given seed gives another reply than in earlier versions. Greedy requests and other sampling settings are unchanged.
+- DeepSeek drafts:
+  - DSpark adds the request's noise to its own logits and guesses the winner, and copied tokens are judged with their noise. Drafts are
+    still only guesses: replies are the ones single steps give.
+  - The draft model is not asked where three copied tokens are nearly sure.
+
 ## v1.9.3 - 2026-12-26
 
 DeepSeek V4.1 Flash decodes faster with bit-identical outputs through concurrent shared-expert execution and a faster DSpark draft stack. On the reference machine (RTX 3090 24 GB + RTX 5090 32 GB, a 16-core desktop CPU, 128 GB DDR5):

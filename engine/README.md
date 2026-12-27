@@ -63,6 +63,7 @@ Paths relative to `src/`.
 | `server/compat.rs` | llama.cpp-compatible endpoints |
 | `server/metrics.rs`, `server/dashboard/`, `server/playground.html` | dashboard, metrics and playground |
 | `server/sample.rs` | CPU token sampling |
+| `noise.rs` | sampling as a race with noise from the seed, the place and the token, the same on CPU and GPU (`kernels/noise.cuh`) |
 | `server/mock.rs` | deterministic mock engine for tests and client bring-up |
 | `server/qwen/` | the Qwen family's tokenizer (`tokenizer.rs`), chat template (`template.rs`, `pyjson.rs`), request conversion (`request.rs`), output parser (`parser.rs`), chat completions (`chat.rs`), Messages (`messages.rs`) and image encoder (`vision.rs`) |
 

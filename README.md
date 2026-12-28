@@ -1,10 +1,5 @@
 <p align="center">
-  <img src="docs/media/luma-icon.png" width="168" alt="Luma">
-</p>
-
-<p align="center">
-  <strong>Frontier mixture-of-experts models on a single GPU.</strong><br>
-  A Rust and CUDA inference engine and API server with tiered expert offloading.
+  <img src="docs/media/banner.jpg" width="100%" alt="Luma, a mixture-of-experts inference engine and API server. Rust and CUDA, experts in GPU memory, RAM and NVMe, OpenAI- and Anthropic-compatible APIs.">
 </p>
 
 <p align="center">

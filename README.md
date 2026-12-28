@@ -13,6 +13,7 @@
   <img alt="CUDA 13" src="https://img.shields.io/badge/CUDA-13-76b900?logo=nvidia&logoColor=white">
   <img alt="Linux x86-64" src="https://img.shields.io/badge/platform-Linux%20x86--64-lightgrey?logo=linux&logoColor=white">
   <a href="https://huggingface.co/joaosump"><img alt="Quants on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20quants-joaosump-ffd21e"></a>
+  <a href="https://ko-fi.com/joaosump"><img alt="Support on Ko-fi" src="https://img.shields.io/badge/Ko--fi-joaosump-ff5e5b?logo=kofi&logoColor=white"></a>
 </p>
 
 <p align="center">

@@ -22,7 +22,7 @@ and the Qwen models (Qwen3.8-Flash-Next, Qwen4-35B-A3B), detected from the model
 | `docs/architecture.md`, `docs/formats.md`, `docs/api.md` | Internals, weight formats, HTTP API, dashboard and metrics |
 | `docs/development.md` | Build, tests, fixtures, command-line tools, release checks |
 | `docs/benchmarks.md` | Speed and quality per release on the reference machine |
-| `docs/media/` | Banner, logo and dashboard screenshot |
+| `docs/media/` | Logo and dashboard screenshot |
 | `engine/` | The `luma` crate (Cargo project root); source layout in [engine/README.md](engine/README.md) |
 | `engine/src/kernels/` | CUDA kernels, compiled by `engine/build.rs` into one fatbin |
 | `engine/tests/` | Integration and GPU tests; `tests/data/` holds the small fixtures |

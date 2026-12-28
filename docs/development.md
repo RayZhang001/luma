@@ -11,7 +11,7 @@ change must pass. How to contribute is in [CONTRIBUTING](../CONTRIBUTING.md); th
 | [`engine/`](../engine/README.md) | The `luma` crate: server, model engines, CUDA and CPU kernels, dashboard |
 | [`quant/`](../quant/README.md) | Quantization and conversion tools |
 | [`bench/`](../bench/README.md) | Memory, PCIe and kernel microbenchmarks |
-| [`docs/`](README.md) | This documentation, the banner, the logo and the dashboard screenshot (`docs/media/`) |
+| [`docs/`](README.md) | This documentation, the logo and the dashboard screenshot (`docs/media/`) |
 | [`tools/`](../tools/) | `check_docs.py`, the documentation checker |
 
 ## Build

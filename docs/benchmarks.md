@@ -14,6 +14,7 @@ An RTX 3090 24 GB and an RTX 5090 32 GB, a 16-core desktop CPU and 128 GB of DDR
 
 | Release | Engine | Measured |
 |---|---|---|
+| 1.9.4 | DeepSeek V4.1 Flash 1214 | the v5 rows below |
 | 1.0.1 | the same as 1.0.0 (documentation only) | the 1.0.0 numbers apply |
 | 1.0.0 | first public release | the tables below |
 
@@ -31,6 +32,9 @@ on (`LUMA_LEND`).
 
 | Release | Model / quant | Context | Metric | Value |
 |---|---|---|---|---:|
+| 1.9.4 | v5, draft model | 28,877 tokens of real replies, temperature 1, conversations of 45-86K tokens | decode, replayed in the engine, 3 noise seeds | 128.3 tok/s |
+| 1.9.4 | v5, draft model | 1,048,231-token prompt | prefill and short reply | 117.7 s |
+| 1.9.4 | v5 | QuantMark, 70 public texts | exact KL against its published teacher, all texts / mean of its ten domains | 0.079 / 0.070 |
 | 1.0.0 | v2 | 2.8K-token prompt | decode, 128 tokens | 60.75 tok/s |
 | 1.0.0 | v2 | 64K-token prompt | decode, 128 tokens | 59.64 tok/s |
 | 1.0.0 | v2 | 2.8K-token prompt | prefill, cold | 1.74 s |
@@ -47,7 +51,7 @@ on (`LUMA_LEND`).
 | 1.0.0 | v2 / v3 | 64 x 2,048 tokens of agentic coding conversations | perplexity | 9.672 / 9.549 |
 | 1.0.0 | v2 / v3 | agentic set, 16 x 1,024 tokens | perplexity | 5.200 / 5.265 |
 
-The first block (decode at 2.8K and 64K, prefill) is a same-boot A/B with the expert placement and lent tail fixed:
+The 1.9.4 rows use the settings of v5's `run.sh`. The first 1.0.0 block (decode at 2.8K and 64K, prefill) is a same-boot A/B with the expert placement and lent tail fixed:
 4 rounds at 2.8K, 3 at 64K, standard deviations of 0.03-0.35 tok/s. The v2 / v3 rows were measured on one boot
 with the same placement ranking; teacher-forced and 2.8K rows are means of 2 runs (v3) and 7 runs (v2). The task suite
 is 12 agentic tasks (tool use, file edits, stopping) through the server with its default sampling; its rate is the

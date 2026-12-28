@@ -49,7 +49,7 @@ through OpenAI- and Anthropic-compatible APIs with a built-in monitoring dashboa
 
 | Model | Recommended weights | Context | Guide |
 |---|---|---:|---|
-| DeepSeek V4.1 Flash 1214 | [joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3) (needs a conversion step, see the guide) | 1,048,576 | [guide](docs/models/deepseek-v4.1-flash.md) |
+| DeepSeek V4.1 Flash 1214 | [joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v5](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v5) (with a draft model and a start script) | 1,048,576 | [guide](docs/models/deepseek-v4.1-flash.md) |
 | DeepSeek V4.1 Flash 1017 | [lxe/DeepSeek-V4.1-Flash-1017-dsx-t16](https://huggingface.co/lxe/DeepSeek-V4.1-Flash-1017-dsx-t16) | 1,048,576 | [guide](docs/models/deepseek-v4.1-flash.md) |
 | [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) | [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) `UD-IQ3_XXS` | 262,144 | [guide](docs/models/qwen3.8-flash-next.md) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `Q8_0` with its BF16 per-layer embedding table | 524,288 | [guide](docs/models/qwen4-35b-a3b.md) |

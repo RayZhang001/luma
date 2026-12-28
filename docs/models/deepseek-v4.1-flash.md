@@ -31,19 +31,22 @@ Details: [formats](../formats.md).
 
 ### Published quants of 1214
 
-Three EXL3 quants of 1214, sized so every routed expert fits in 56 GB of VRAM (two GPUs) plus a 110 GB RAM arena,
+Four EXL3 quants of 1214, sized so every routed expert fits in 56 GB of VRAM (two GPUs) plus a 110 GB RAM arena,
 with no expert read from NVMe at 1M context. They hold the experts and the dense half (attention, shared experts and
 head at 6 bits, embedding, router, norms, BF16 vision tower); the Engram tables stay in the official checkpoint.
 
 | Repository | Size | Routed experts | Lucebox KL | Status |
 |---|---:|---|---:|---|
-| [`joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3`](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3) | 161.15 GB | 152.5 GB, 2.244 bpw: 1.5 / 2 / 3 bits per expert | 0.0768 | recommended |
+| [`joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v5`](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v5) | 170.5 GB, draft model included | 152.5 GB, 2.245 bpw: 1.5 / 2 / 2.5 / 3 bits per expert | 0.092 ² | recommended: runs as downloaded |
+| [`joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3`](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3) | 161.15 GB | 152.5 GB, 2.244 bpw: 1.5 / 2 / 3 bits per expert | 0.0768 | |
 | [`joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v2`](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v2) | 161.15 GB | 152.5 GB, 2.244 bpw: 1.5 / 2 / 3 bits per expert | 0.0816 | |
 | [`joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw`](https://huggingface.co/joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw) (v1) | | 145.4 GB: 2.0 / 2.5 bits per expert | 0.1316 ¹ | |
 
 Lucebox KL: top-256 KL divergence against the lossless 1214 model (its official MXFP4 experts) on 8 x 1,024 tokens of
 Lucebox's evaluation set, the mean of two expert placements; lower is closer to the original. ¹ v1 was measured in an
-earlier run of the same evaluation, on an earlier Luma build.
+earlier run of the same evaluation, on an earlier Luma build. ² Against a newer teacher. The bit plans of v1 to v3 were
+tuned on these eight rows, v5's was not. On QuantMark's 70 public texts v5 is 26% closer to the original than v3's plan
+with better experts, on nine kinds of text out of ten (code is level or slightly behind). There is no v4.
 
 What changed between them:
 
@@ -60,13 +63,16 @@ What changed between them:
   bytes they free go to 3-bit gate / up and down on the most routed experts: 6,190 experts have a 3-bit down
   projection (v2: 4,003). 6% lower KL than v2, decode 3-4% slower (fewer of the larger experts fit in VRAM).
 
-Each repository's `expert_map.json` lists every expert matrix's width and source.
+- **v5:** new widths at the same size, 13,496 experts quantized again, each calibrated on the tokens routed to it. Bits are spread more evenly: rarely used
+  experts at 1.5 bits cost far more KL than their traffic suggests, so 1,434 of them are left instead of v3's 4,632. Exact KL on
+  [QuantMark](https://github.com/kindlingai/quantmark)'s 70 public texts is 0.079, the mean of its ten domains 0.070 (our measurement; the model card compares
+  other quants). It comes in Luma's own GGUF layout with the 6-bit dense half, the draft model and a start script.
+
+The `expert_map.json` of v1 to v3 lists every expert matrix's width and source.
 
 > [!IMPORTANT]
-> Luma reads EXL3 experts from a GGUF. Running these quants needs two things that are not in this repository yet: a
-> per-expert mix step that writes their experts into Luma's GGUF types (`quant/splice_exl3m1.py` takes one width per
-> layer and projection, and these quants mix widths within a layer), and a 1214 dense-half GGUF to put them in. The
-> measurements on this page were made with such conversions. The 1017 path below runs with public files only.
+> Luma reads EXL3 experts from a GGUF. v5 is one. v1 to v3 are in exllamav3's layout, and the per-expert mix step that would convert them is not in this
+> repository (`quant/splice_exl3m1.py` takes one width per layer and projection).
 
 ## Download
 
@@ -86,14 +92,13 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir DeepSeek-V4.1-Flash
 Other 1017 expert sets, such as turboderp's [EXL3](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3)
 quants (one width per layer), are converted with [`quant/splice_exl3m1.py`](../../quant/README.md).
 
-For 1214, the Engram tables and tokenizer come from the 1214 checkpoint the same way, and the published quants
-download whole:
+For 1214, the Engram tables come from the 1214 checkpoint the same way, and v5 holds everything else:
 
 ```bash
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --local-dir DeepSeek-V4.1-Flash-1214 \
   --include model.safetensors.index.json tokenizer.json \
             model-00047-of-00048.safetensors model-00048-of-00048.safetensors
-hf download joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v3 --local-dir DeepSeek-V4.1-Flash-1214-EXL3-v3
+hf download joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw-v5 --local-dir v5
 ```
 
 ## Run
@@ -113,6 +118,12 @@ One GPU, 128K context:
 - `--gpu0-gb` sets the GPU memory for experts; a negative value means all free memory except that many GB.
 - `--arena-gb` sets the pinned RAM arena; experts that fit in neither tier are read from the model file.
 - A `vision.safetensors` next to the model enables image input; `--no-vision` turns it off.
+
+1214 with v5, on an RTX 50 and a second 24 GB GPU, 1M context, draft model on (the script's first lines say what to change for other machines):
+
+```bash
+LUMA=./target/release/luma-server ENGRAM=DeepSeek-V4.1-Flash-1214 v5/run.sh --host 0.0.0.0
+```
 
 The full window on two GPUs, as on the [benchmarks](../benchmarks.md)' reference machine (RTX 5090 as the first
 GPU, RTX 3090 as the second):
@@ -185,7 +196,7 @@ in [Settings: DeepSeek V4.1 Flash](../settings.md#deepseek-v41-flash); the serve
 - Lent prefill memory: `LUMA_LEND`, `LUMA_LEND_ADAPT`, `LUMA_LEND_RESELECT`: more experts on the GPU between
   prompts, faster decode; outputs change at rounding level, as with any placement change.
 - Draft model: `LUMA_DSPARK`, on an RTX 50: the checkpoint's own draft layers, packed by
-  [`quant/dspark_pack.py`](../../quant/README.md#deepseeks-draft-model); the same replies at the same placement.
+  [`quant/dspark_pack.py`](../../quant/README.md#deepseeks-draft-model) or ready-made in v5's `dspark/`; the same replies at the same placement.
 - Throughput: `--slots`, `--chunk`.
 - Conversation cache: `LUMA_PARK_SLOTS`, `LUMA_PARK_GB`, `LUMA_KV_DISK_DIR`, `LUMA_KV_DISK_GB`.
 - Options that change outputs, off by default: `LUMA_DEFER` (expert deferral), `LUMA_ROUTE_BIAS`, `LUMA_ABLATE`

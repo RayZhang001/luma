@@ -99,15 +99,24 @@ pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
     if matches!(isa(), Isa::Zmm | Isa::ZmmV) {
         return unsafe { vz::prep_group(x, suh, gr, a) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+        return unsafe { vy::prep_group(x, suh, gr, a) };
+    }
     prep_group_scalar(x, suh, gr, a)
 }
 
-/// direct AVX-512 EXL3 mul1 prep writing only the needed `x1` and/or `x2` arrays (skipping `x4` and dead format);
-/// returns false when AVX-512 prep is unavailable so the caller falls back to `prep_group` + scalar packing
+/// direct AVX-512 / AVX2 EXL3 mul1 prep writing only the needed `x1` and/or `x2` arrays (skipping `x4` and dead format);
+/// returns false when SIMD prep is unavailable so the caller falls back to `prep_group` + scalar packing
 pub(super) fn prep_group_m1_fast(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, write_x1: bool, write_x2: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     if matches!(isa(), Isa::Zmm | Isa::ZmmV) {
         unsafe { vz::prep_group_m1(x, suh, gr, a, write_x1, write_x2) };
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+        unsafe { vy::prep_group_m1(x, suh, gr, a, write_x1, write_x2) };
         return true;
     }
     let _ = (x, suh, gr, a, write_x1, write_x2);
@@ -147,6 +156,10 @@ pub fn post_block(y: &mut [f32], svh: &[u8], o: usize) {
     #[cfg(target_arch = "x86_64")]
     if matches!(isa(), Isa::Zmm | Isa::ZmmV) {
         return unsafe { vz::post_block(y, svh, o) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+        return unsafe { vy::post_block(y, svh, o) };
     }
     post_block_scalar(y, svh, o)
 }
@@ -286,6 +299,164 @@ mod vz {
             let sp = svh.as_ptr().add(2 * o);
             for (i, r) in v.iter().enumerate() {
                 _mm512_storeu_ps(y.as_mut_ptr().add(16 * i), _mm512_mul_ps(*r, _mm512_cvtph_ps(_mm256_loadu_si256(sp.add(32 * i) as *const __m256i))));
+            }
+        }
+    }
+}
+
+/// prep_group / prep_group_m1 / post_block on AVX2 + F16C: bit-exact to scalar (fwht128 in exact butterfly order,
+/// _mm256_cvtps_epi32 ties-to-even).
+#[cfg(target_arch = "x86_64")]
+mod vy {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn fwht128(v: &mut [__m256; 16]) {
+        for r in v.iter_mut() {
+            let p1 = _mm256_permute_ps(*r, 0b10_11_00_01);
+            *r = _mm256_blend_ps(_mm256_add_ps(*r, p1), _mm256_sub_ps(p1, *r), 0b1010_1010);
+            let p2 = _mm256_permute_ps(*r, 0b01_00_11_10);
+            *r = _mm256_blend_ps(_mm256_add_ps(*r, p2), _mm256_sub_ps(p2, *r), 0b1100_1100);
+            let p4 = _mm256_permute2f128_ps(*r, *r, 0x01);
+            *r = _mm256_blend_ps(_mm256_add_ps(*r, p4), _mm256_sub_ps(p4, *r), 0b1111_0000);
+        }
+        for h in [1usize, 2, 4, 8] {
+            for i in (0..16).step_by(2 * h) {
+                for j in i..i + h {
+                    let (a, c) = (v[j], v[j + h]);
+                    v[j] = _mm256_add_ps(a, c);
+                    v[j + h] = _mm256_sub_ps(a, c);
+                }
+            }
+        }
+        let s = _mm256_set1_ps(1.0 / (crate::numerics::ROT as f32).sqrt());
+        for r in v.iter_mut() {
+            *r = _mm256_mul_ps(*r, s);
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hmax_ps(mx: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps(mx, 1);
+        let lo = _mm256_castps256_ps128(mx);
+        let m4 = _mm_max_ps(lo, hi);
+        let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        let m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 0x01));
+        _mm_cvtss_f32(m1)
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum_epi32(s: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256(s, 1);
+        let lo = _mm256_castsi256_si128(s);
+        let s4 = _mm_add_epi32(lo, hi);
+        let s2 = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
+        let s1 = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+        _mm_cvtsi128_si32(s1)
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) unsafe fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
+        unsafe {
+            assert!(x.len() >= 256 && suh.len() >= 512 * (gr + 1) && a.x4.len() >= 128 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
+            let (xp, sp) = (x.as_ptr(), suh.as_ptr().add(512 * gr));
+            let sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+            let mut v = [[_mm256_setzero_ps(); 16]; 2];
+            for (b, vb) in v.iter_mut().enumerate() {
+                for (i, r) in vb.iter_mut().enumerate() {
+                    let o = 128 * b + 8 * i;
+                    *r = _mm256_mul_ps(_mm256_loadu_ps(xp.add(o)), _mm256_cvtph_ps(_mm_loadu_si128(sp.add(2 * o) as *const __m128i)));
+                }
+                fwht128(vb);
+            }
+            let mut mx = _mm256_setzero_ps();
+            for r in v.iter().flatten() {
+                mx = _mm256_max_ps(mx, _mm256_and_ps(*r, sign_mask));
+            }
+            let m = hmax_ps(mx);
+            let idv = _mm256_set1_ps(if m > 0.0 { 127.0 / m } else { 0.0 });
+            let mut sum = _mm256_setzero_si256();
+            let xo = a.x4.as_mut_ptr().add(128 * gr);
+            for (c, r) in v.iter().flatten().enumerate() {
+                let q = _mm256_cvtps_epi32(_mm256_mul_ps(*r, idv));
+                sum = _mm256_add_epi32(sum, q);
+                let lo = _mm256_castsi256_si128(q);
+                let hi = _mm256_extracti128_si256(q, 1);
+                let q16 = _mm_packs_epi32(lo, hi);
+                let q8 = _mm_packs_epi16(q16, q16); // low 8 bytes = q[0..8]
+                let doubled = _mm_unpacklo_epi8(q8, q8); // 16 bytes = [q0 q0 q1 q1 ... q7 q7]
+                _mm_storeu_si128(xo.add(4 * c) as *mut __m128i, doubled);
+            }
+            a.d[gr] = m / 127.0;
+            a.s[gr] = hsum_epi32(sum);
+        }
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) unsafe fn prep_group_m1(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, write_x1: bool, write_x2: bool) {
+        unsafe {
+            assert!(x.len() >= 256 && suh.len() >= 512 * (gr + 1) && a.d.len() > gr && a.s.len() > gr);
+            if write_x1 {
+                assert!(a.x1.len() >= 256 * (gr + 1));
+            }
+            if write_x2 {
+                assert!(a.x2.len() >= 128 * (gr + 1));
+            }
+            let (xp, sp) = (x.as_ptr(), suh.as_ptr().add(512 * gr));
+            let sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+            let mut v = [[_mm256_setzero_ps(); 16]; 2];
+            for (b, vb) in v.iter_mut().enumerate() {
+                for (i, r) in vb.iter_mut().enumerate() {
+                    let o = 128 * b + 8 * i;
+                    *r = _mm256_mul_ps(_mm256_loadu_ps(xp.add(o)), _mm256_cvtph_ps(_mm_loadu_si128(sp.add(2 * o) as *const __m128i)));
+                }
+                fwht128(vb);
+            }
+            let mut mx = _mm256_setzero_ps();
+            for r in v.iter().flatten() {
+                mx = _mm256_max_ps(mx, _mm256_and_ps(*r, sign_mask));
+            }
+            let m = hmax_ps(mx);
+            let idv = _mm256_set1_ps(if m > 0.0 { 127.0 / m } else { 0.0 });
+            let mut sum = _mm256_setzero_si256();
+            let bcast0 = _mm256_setr_epi32(
+                0x0000_0000, 0x0404_0404, 0x0808_0808, 0x0c0c_0c0c,
+                0x0000_0000, 0x0404_0404, 0x0808_0808, 0x0c0c_0c0c,
+            );
+            let x1o = a.x1.as_mut_ptr().add(256 * gr);
+            let x2o = a.x2.as_mut_ptr().add(128 * gr);
+            for (c, r) in v.iter().flatten().enumerate() {
+                let q = _mm256_cvtps_epi32(_mm256_mul_ps(*r, idv));
+                sum = _mm256_add_epi32(sum, q);
+                if write_x1 {
+                    let q1 = _mm256_shuffle_epi8(q, bcast0);
+                    _mm256_storeu_si256(x1o.add(8 * c) as *mut __m256i, q1);
+                }
+                if write_x2 {
+                    let lo = _mm256_castsi256_si128(q);
+                    let hi = _mm256_extracti128_si256(q, 1);
+                    let q2 = _mm_packs_epi32(lo, hi);
+                    _mm_storeu_si128(x2o.add(4 * c) as *mut __m128i, q2);
+                }
+            }
+            a.d[gr] = m / 127.0;
+            a.s[gr] = hsum_epi32(sum);
+        }
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub(super) unsafe fn post_block(y: &mut [f32], svh: &[u8], o: usize) {
+        unsafe {
+            assert!(y.len() >= 128 && svh.len() >= 2 * (o + 128));
+            let mut v: [__m256; 16] = std::array::from_fn(|i| _mm256_loadu_ps(y.as_ptr().add(8 * i)));
+            fwht128(&mut v);
+            let sp = svh.as_ptr().add(2 * o);
+            for (i, r) in v.iter().enumerate() {
+                _mm256_storeu_ps(y.as_mut_ptr().add(8 * i), _mm256_mul_ps(*r, _mm256_cvtph_ps(_mm_loadu_si128(sp.add(16 * i) as *const __m128i))));
             }
         }
     }
@@ -1174,6 +1345,49 @@ mod tests {
             post_block_scalar(&mut y1, &suh, o);
             unsafe { vz::post_block(&mut y2, &suh, o) };
             assert!(same(&y1, &y2), "post round {round}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prep_vectors_avx2_match_scalar() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let mut seed = 0x0bad_5eed_1234_5678u64;
+        let k = 1024;
+        let same = |p: &[f32], q: &[f32]| p.iter().zip(q).all(|(a, b)| a.to_bits() == b.to_bits());
+        for round in 0..200 {
+            let scale = [1e-3f32, 1.0, 37.0, 1e4][round % 4];
+            let mut x: Vec<f32> = (0..k).map(|_| ((rng(&mut seed) % 20001) as f32 / 10000.0 - 1.0) * scale).collect();
+            if round == 7 {
+                x[256..512].fill(0.0);
+            }
+            let suh: Vec<u8> = (0..k).flat_map(|_| f16::from_f32((rng(&mut seed) % 2001) as f32 / 1000.0 - 1.0).to_le_bytes()).collect();
+            let mut a = Act { x4: vec![0; k / 2], x1: vec![], x2: vec![], d: vec![0.0; k / 256], s: vec![0; k / 256] };
+            let mut b = a.clone();
+            let mut c = Act { x4: vec![], x1: vec![0; k], x2: vec![0; k / 2], d: vec![0.0; k / 256], s: vec![0; k / 256] };
+            for gr in 0..k / 256 {
+                prep_group_scalar(&x[256 * gr..], &suh, gr, &mut a);
+                unsafe { vy::prep_group(&x[256 * gr..], &suh, gr, &mut b) };
+                unsafe { vy::prep_group_m1(&x[256 * gr..], &suh, gr, &mut c, true, true) };
+            }
+            assert!(a.x4 == b.x4 && a.s == b.s && same(&a.d, &b.d), "avx2 prep round {round}");
+            assert!(c.s == a.s && same(&c.d, &a.d), "avx2 prep_m1 meta round {round}");
+            for i in 0..k {
+                let q = (a.x4[i / 2] >> (16 * (i % 2))) as u8 as u32;
+                assert_eq!(c.x1[i], q.wrapping_mul(0x0101_0101) as i32, "avx2 prep_m1 x1 round {round} i {i}");
+            }
+            for m in 0..k / 2 {
+                let p = a.x4[m] as u32;
+                let want = ((p as u8 as i8 as i16 as u16 as u32) | ((p >> 16) as u8 as i8 as i16 as u16 as u32) << 16) as i32;
+                assert_eq!(c.x2[m], want, "avx2 prep_m1 x2 round {round} m {m}");
+            }
+            let o = 128 * (round % (k / 128));
+            let (mut y1, mut y2) = (x[o..o + 128].to_vec(), x[o..o + 128].to_vec());
+            post_block_scalar(&mut y1, &suh, o);
+            unsafe { vy::post_block(&mut y2, &suh, o) };
+            assert!(same(&y1, &y2), "avx2 post round {round}");
         }
     }
 }

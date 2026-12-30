@@ -378,6 +378,25 @@ keeps those of q_b, o_b and the Engram projection (any of them) in f16, which ch
   and CPU MoE batching (`LUMA_PF_SHIP_OVERLAP`, `LUMA_PF_CPU_BATCH`), the next expert dequantized ahead and parallel
   gate / up streams (`LUMA_PREFILL_DQ_AHEAD`, `LUMA_PREFILL_GU_PAR`).
 
+### A prompt's rows over several GPUs
+
+`LUMA_PF_ROWS=1` (with `LUMA_SPLIT=1`; `gpumodel/prefill/cards.rs`, `cards_moe.rs`) deals the rows of a chunk of at least
+`LUMA_PF_ROWS_MIN` tokens over the GPUs ("cards"), an equal and contiguous share each. A card runs the attention, compressor,
+indexer, router, shared expert and Engram projection of its own rows, and the routed experts it holds on the rows of all.
+
+- **What crosses**, through pinned memory: the window before a card's first row; in the layers that write the long-range
+  caches, all new compressed rows and index keys, which every card puts into its own; the experts' inputs of all rows to every
+  card, and the partial sums back. After a prompt all cards hold the same caches, as `LUMA_SPLIT` needs them for decode.
+- **Two batches.** A layer's rows go through it in two halves, the later rows first. The first half's inputs and sums travel
+  while the cards compute on the second, and the second's while the next layer's attention is at the first.
+- **Experts.** The routing of the first half places a layer's experts that are on no card: those with the fewest rows go to
+  the CPU, which has them done before the cards are through with theirs, each other one is copied to the card with the least to do.
+- **Matrices.** Cards after the first hold only their parts of the attention's large matrices for decode. The whole ones come
+  from pinned RAM a layer ahead, once a chunk.
+- **The decoder** reads only the end of a prompt: the first GPU runs those layers alone on the last rows, as without the switch.
+- **Memory.** A card's buffers and those of a shorter prompt share one slab, which is lent to experts between prompts:
+  GPU1's as `LUMA_G1_LEND` does, the later cards' with experts picked once a prompt.
+
 ## DeepSeek V4.1 Flash: serving
 
 ### Conversation cache

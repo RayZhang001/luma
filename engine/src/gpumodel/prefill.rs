@@ -10,12 +10,22 @@
 use super::*;
 use crate::gguf::GType;
 
+mod cards;
+mod cards_moe;
+mod dense;
+pub(super) use cards::{Cards, rows_on};
+use dense::*;
+
 /// Chunk-wide buffers (one row per chunk token: residual stream, window rows, routing) are sized by `tmax`;
 /// scratch (attention projections, indexer queries, engram rows, one expert's token slice) by `sub`, the rows
 /// per attention / expert pass. Only the expert weights must be streamed once per chunk, so a long chunk
 /// (fewer weight streams per prompt) costs ~127 KB of VRAM per token instead of ~690 KB.
 pub struct PrefillBufs {
     pub tmax: usize,
+    /// the most rows of a chunk they serve: `tmax`, or more under LUMA_PF_ROWS, whose cards have a share each (cards.rs)
+    pub(crate) chunk: usize,
+    /// LUMA_PF_ROWS
+    all: Option<cards::AllRows>,
     /// rows per attention / engram / expert pass (LUMA_PREFILL_SUB, default 2048, at most tmax)
     pub sub: usize,
     /// `h` and `x` hold bf16 (LUMA_PF_CHUNK_ADAPT's larger chunks, for prompts LUMA_PF_H_BF16 covers): the values are bf16's
@@ -331,9 +341,22 @@ impl PrefillBufs {
     /// `score_ctx`: the positions the indexer's score rows, candidate masks and top-k scratch hold (the whole context, or
     /// what the prompt reaches)
     pub fn new(g: &Gpu, m: &Model, tmax: usize, score_ctx: usize, narrow: bool) -> Result<PrefillBufs> {
-        let c = &m.cfg;
         let tmax = tmax.max(1);
-        let sub = std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, tmax);
+        Self::of(g, m, (tmax, pf_sub(tmax)), score_ctx, narrow, true)
+    }
+
+    /// LUMA_PF_ROWS: a card's, for its share of chunks of `chunk` rows, `tmax` rows of its own at most
+    fn by_rows(g: &Gpu, m: &Model, chunk: usize, (tmax, sub): (usize, usize), score_ctx: usize, experts: bool) -> Result<PrefillBufs> {
+        let mut p = Self::of(g, m, (tmax, sub), score_ctx, true, experts)?;
+        let end = g.alloc(1)?.ptr;
+        p.all = Some(cards::AllRows::new(g, m, chunk, (p.qr.ptr, end))?);
+        p.chunk = chunk;
+        Ok(p)
+    }
+
+    /// `tmax` rows, `sub` a pass; `experts`: with staging for streamed experts
+    fn of(g: &Gpu, m: &Model, (tmax, sub): (usize, usize), score_ctx: usize, narrow: bool, experts: bool) -> Result<PrefillBufs> {
+        let c = &m.cfg;
         let f = |n: usize| g.alloc(n * 4);
         let hq = c.n_heads * c.head_dim;
         let max_in = hq.max(c.hc * c.dim).max(6144);
@@ -343,16 +366,20 @@ impl PrefillBufs {
         anyhow::ensure!(3 * c.inter * c.dim <= max_w && c.top_k <= 8, "prefill buffers: unexpected expert shape");
         // two Q8_0 experts; half as large again where a chunk is one pass (`prestage` fills them)
         let stage = 3 * c.inter * c.dim / 32 * 34 + 4096;
-        let stage = if tmax > sub { stage } else { stage / 2 * 3 };
+        let stage = if !experts { 1 } else if tmax > sub { stage } else { stage / 2 * 3 };
         let nb = score_ctx / c.cand_block + 1;
         let qrows = if narrow { SUB_SIZED } else { SUB };
         let e = if narrow { 2 } else { 4 };
+        // LUMA_PF_ROWS makes the window's rows before a pass with it
+        let halo = if cards::rows_on() { c.window } else { 0 };
         anyhow::ensure!((!prefill_i8() && pf_m1_i8() == 0) || sub % 4 == 0, "LUMA_PREFILL_I8 / LUMA_PF_M1_I8 need LUMA_PREFILL_SUB % 4 == 0 (int8 GEMM rows)");
         Ok(PrefillBufs {
             tmax,
+            chunk: tmax,
+            all: None,
             sub,
             narrow,
-            xp: if narrow { Some(f(sub * c.dim)?) } else { None },
+            xp: if narrow { Some(f((sub + halo) * c.dim)?) } else { None },
             nbmax: nb,
             h: g.alloc(tmax * c.hc * c.dim * e)?,
             x: g.alloc(tmax * c.dim * e)?,
@@ -369,7 +396,7 @@ impl PrefillBufs {
             wrow: f(tmax * 8)?,
             qr: f(sub * c.q_lora)?,
             q: f(sub * hq)?,
-            kv: f(sub * c.head_dim)?,
+            kv: f((sub + halo) * c.head_dim)?,
             o: f(sub * hq)?,
             r: f(sub * c.o_groups * c.o_lora)?,
             act16: g.alloc(sub * max_in * 2)?,
@@ -463,6 +490,10 @@ impl PrefillBufs {
 
 /// staging slots at most (PrefillBufs::stage_slots)
 const MAX_STAGES: usize = 16;
+/// LUMA_PREFILL_SUB (default 2048): rows a pass, for chunks of up to `tmax`
+pub(super) fn pf_sub(tmax: usize) -> usize {
+    std::env::var("LUMA_PREFILL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(2048usize).clamp(1, tmax)
+}
 /// prestaged experts per layer at most (GpuModel::prestage)
 const MAX_PRESTAGE: usize = 192;
 /// LUMA_PF_EXACT_CONE (read once; default on, 0 off): from layer 20 on, a prompt's last chunk runs each layer in full only on
@@ -882,20 +913,6 @@ pub(crate) fn warm_on() -> bool {
 fn pf_once_dq() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_PF_ONCE_DQ").is_ok_and(|v| v == "0"));
     *ON
-}
-
-/// Pre-dequantized F16 pointers inside pb.w16 for all dense matrices of one layer's prefill_attention passes.
-struct AttnW16 {
-    q_a: u64,
-    q_b: u64,
-    kv: u64,
-    o_a: Vec<u64>,
-    o_b: u64,
-    comp_kv: u64,
-    comp_gate: u64,
-    idx_k: u64,
-    idx_q_b: u64,
-    idx_proj: u64,
 }
 
 /// Whether every embedding value is a bf16 value (LUMA_PF_H_BF16 needs it): a BF16 table is; an F16 one converted from a
@@ -2189,26 +2206,15 @@ impl GpuModel<'_> {
     fn route_rows(&self, pb: &PrefillBufs, li: usize, r0: usize, s0: usize, ns: usize) -> Result<()> {
         let c = &self.m.cfg;
         let (d, l) = (c.dim, &self.layers[li]);
-        let xs = pb.x_row(r0 + s0, d);
-        // inputs are bf16-rounded, so bf16 x bf16 with f32 accumulation is exact
-        let xb = if pb.narrow {
-            xs
-        } else {
-            self.g.launch(self.k["to_bf16"], (((ns * d) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(pb.act16.ptr), Arg::I((ns * d) as i32)])?;
-            pb.act16.ptr
-        };
-        self.g.gemm_bf16(xb, l.gate_w.buf.ptr, pb.tmp.ptr, ns, d, c.n_experts, c.n_experts)?;
-        let topk = |bias: u64, lg: usize, at: usize, rows: usize| {
-            let (lg, k4) = ((lg * c.n_experts * 4) as u64, (at * c.top_k * 4) as u64);
-            self.g.launch(self.k["router_topk"], (rows as u32, 1, 1), 32, 0, &[Arg::P(pb.tmp.ptr + lg), Arg::P(bias), Arg::P(pb.sel.ptr + k4), Arg::P(pb.wts.ptr + k4), Arg::I(c.n_experts as i32), Arg::I(c.top_k as i32), Arg::F(c.route_scale), Arg::P(self.bonus_ptr(li))])
-        };
-        topk(l.gate_bias.ptr, 0, s0, ns)?;
+        let dn = self.dense();
+        let at = |row: usize| (row * c.top_k * 4) as u64;
+        dn.route(pb, &LayerW::from(l), pb.x_row(r0 + s0, d), ns, pb.sel.ptr + at(s0), pb.wts.ptr + at(s0), self.bonus_ptr(li))?;
         // tokens inside an image span select with the vision bias (model.py Gate: bias_vl)
         if let Some(bvl) = &l.gate_bias_vl {
             for &(lo, hi) in &self.img_rows {
                 let (a, b) = (lo.max(r0 + s0), hi.min(r0 + s0 + ns));
                 if a < b {
-                    topk(bvl.ptr, a - r0 - s0, a - r0, b - a)?;
+                    dn.route_topk(pb, a - r0 - s0, b - a, bvl.ptr, pb.sel.ptr + at(a - r0), pb.wts.ptr + at(a - r0), self.bonus_ptr(li))?;
                 }
             }
         }
@@ -2347,453 +2353,6 @@ impl GpuModel<'_> {
         }
     }
 
-    /// out f16 [rows][cols] = a weight of type `ty` (dequant_f16's ids): eight values per thread and 16-byte stores
-    /// (dequant_f16_x8, the same per-element code, so identical values); LUMA_DQ_OLD=1: one value per thread.
-    fn dequant16(&self, ty: i32, w: u64, scale: u64, out: u64, rows: usize, cols: usize) -> Result<()> {
-        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let args = [Arg::I(ty), Arg::P(w), Arg::P(scale), Arg::P(out), Arg::I(rows as i32), Arg::I(cols as i32)];
-        let grid = (((cols / 8) as u32).div_ceil(256), rows as u32, 1);
-        let short = [Arg::P(w), Arg::P(out), Arg::I(rows as i32), Arg::I(cols as i32)];
-        if *OLD.get_or_init(|| std::env::var_os("LUMA_DQ_OLD").is_some()) {
-            self.g.launch(self.k["dequant_f16"], ((cols as u32).div_ceil(256), rows as u32, 1), 256, 0, &args)
-        } else if ty == GType::Q2_0 as u32 as i32 && cols % 64 == 0 {
-            self.g.launch(self.k["dequant_q2_0_x8"], grid, 256, 0, &short)
-        } else if ty == GType::Ptq1_0 as u32 as i32 && cols % 128 == 0 {
-            self.g.launch(self.k["dequant_ptq1_0_x8"], grid, 256, 0, &short)
-        } else if cols % 8 == 0 {
-            self.g.launch(self.k["dequant_f16_x8"], grid, 256, 0, &args)
-        } else {
-            self.g.launch(self.k["dequant_f16"], ((cols as u32).div_ceil(256), rows as u32, 1), 256, 0, &args)
-        }
-    }
-
-    /// y[n][w.rows] = x[n][w.cols] . W^T through f16 tensor cores (W dequantized into pb.w16 first)
-    fn gemm(&self, pb: &PrefillBufs, w: &DMat, x: u64, y: u64, n: usize) -> Result<()> {
-        if let Some(m1) = &w.m1 {
-            anyhow::ensure!(m1.batch == 1, "EXL3 dense: gemm on a batch of {}", m1.batch);
-            return self.gemm_m1(pb, w, m1, 0, x, w.cols, y, w.rows, n);
-        }
-        if w.q6.is_some() {
-            return self.gemm_q6(pb, w, 0, w.rows, w.cols, x, w.cols, y, w.rows, n);
-        }
-        let (wp, sp, id) = w.ptrs(0);
-        self.gemm_raw(pb, id, wp, sp, w.rows, w.cols, w.act_fp8, x, y, n)
-    }
-
-    /// [DS-P46] GPU0 prefill GEMM: uses CUBLAS_COMPUTE_16F into `scratch` + `qwp_f16_f32` when `use_f16` is true
-    /// and `scratch` does not alias `y` and fits `n * out * 2` bytes; otherwise standard FP32-acc `gemm_f16`.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_pf_f16(&self, pb: &PrefillBufs, use_f16: bool, scratch: u64, x: u64, w: u64, y: u64, n: usize, k: usize, out: usize, ldy: usize) -> Result<()> {
-        if use_f16 && y != pb.tmp.ptr && n * out * 2 <= pb.tmp.bytes {
-            self.g.gemm_f16h_c16(x, w, scratch, n, k, out, out)?;
-            self.g.launch(self.k["qwp_f16_f32"], ((out as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(scratch), Arg::I(out as i32), Arg::P(y), Arg::I(ldy as i32), Arg::I(out as i32)])
-        } else {
-            self.g.gemm_f16(x, w, y, n, k, out, ldy)
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_pf_f16_bg(&self, s: &crate::gpu::BgStream, use_f16: bool, scratch: u64, x: u64, w: u64, y: u64, n: usize, k: usize, out: usize, ldy: usize) -> Result<()> {
-        if use_f16 {
-            self.g.gemm_f16h_c16_bg(s, x, w, scratch, n, k, out, out)?;
-            self.g.launch_bg(s, self.k["qwp_f16_f32"], ((out as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(scratch), Arg::I(out as i32), Arg::P(y), Arg::I(ldy as i32), Arg::I(out as i32)])
-        } else {
-            self.g.gemm_f16_bg(s, x, w, y, n, k, out, ldy)
-        }
-    }
-
-
-    /// Fused f16-acc GEMM + T16 post-Hadamard epilogue: skips `qwp_f16_f32` when `use_f16 && pf_f16_direct()`.
-    /// Bit-exact to `gemm_pf_f16` + `t16_post_ld[_v4]`.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_pf_t16_post(&self, pb: &PrefillBufs, use_f16: bool, x: u64, w: u64, y: u64, ldy: usize, svh: u64, n: usize, k: usize, nn: usize, v4_ok: bool) -> Result<()> {
-        let wgrid = (((nn / 128 * n) as u32).div_ceil(4), 1, 1);
-        if use_f16 && pf_f16_direct() && y != pb.tmp.ptr && n * nn * 2 <= pb.tmp.bytes {
-            self.g.gemm_f16h_c16(x, w, pb.tmp.ptr, n, k, nn, nn)?;
-            let post_k = if v4_ok && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_f16_v4" } else { "t16_post_ld_f16" };
-            return self.g.launch(self.k[post_k], wgrid, 128, 0, &[Arg::P(pb.tmp.ptr), Arg::P(y), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(n as i32)]);
-        }
-        self.gemm_pf_f16(pb, use_f16, pb.tmp.ptr, x, w, y, n, k, nn, ldy)?;
-        let post_k = if v4_ok && ldy % 4 == 0 && y % 16 == 0 { "t16_post_ld_v4" } else { "t16_post_ld" };
-        self.g.launch(self.k[post_k], wgrid, 128, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(n as i32)])
-    }
-
-    /// EXL3 dense matrix `idx` of w's batch: y[n][ldy] = x[n][ldx] (cols 0..k) . W^T (f16 inputs, as the
-    /// f16 path). `pack_k`: "pack_t16_pre" (raw), "pack_t16_pre_fp8" (fused fake_fp8), or "pack_t16_pre_bf16" (fused round_bf16).
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_m1_pack(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, idx: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pack_k: &str) -> Result<()> {
-        let k = m1.k;
-        let g = &self.g;
-        let nn = m1.n;
-        let base = w.buf.ptr + (idx * m1.stride()) as u64;
-        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-        g.launch(self.k[pack_k], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
-        g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
-        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, pb.w16.ptr, y, ldy, base + tb + 2 * k as u64, n, k, nn, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_m1(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, idx: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        let k = m1.k;
-        if pf_t16_fuse() && k % 128 == 0 {
-            return self.gemm_m1_pack(pb, w, m1, idx, x, ldx, y, ldy, n, "pack_t16_pre");
-        }
-        self.g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-        self.gemm_m1_f16(pb, w, m1, idx, pb.act16.ptr, y, ldy, n)
-    }
-
-    /// Pre-dequantized EXL3 dense GEMM with explicit fused pack kernel (`pack_t16_pre_fp8` / `pack_t16_pre_bf16`).
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_w16_m1_pack(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, idx: usize, w16: u64, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pack_k: &str) -> Result<()> {
-        let g = &self.g;
-        let (k, nn) = (m1.k, m1.n);
-        let base = w.buf.ptr + (idx * m1.stride()) as u64;
-        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-        g.launch(self.k[pack_k], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, w16, y, ldy, base + tb + 2 * k as u64, n, k, nn, true)
-    }
-
-    /// Dequantize an EXL3 dense matrix (batch entry `idx`) to int8 codes at `dst`
-    fn dequant_dmat_i8(&self, w: &DMat, idx: usize, dst: u64) -> Result<()> {
-        let m1 = w.m1.as_ref().unwrap();
-        let base = w.buf.ptr + (idx * m1.stride()) as u64;
-        let kn = if m1.k2 == 12 { "dequant_m1x_i8_opt" } else { "dequant_m1x_i8" };
-        self.g.launch(self.k[kn], ((m1.k as u32).div_ceil(512), (m1.n / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(dst), Arg::I(m1.n as i32), Arg::I(m1.k as i32)])
-    }
-
-    /// As `dequant_dmat_f16`, or to int8 codes where `dense_i8` runs the matrix in int8
-    fn dequant_dmat(&self, w: &DMat, idx: usize, dst: u64, bit: u8) -> Result<()> {
-        if dense_i8(w, bit) { self.dequant_dmat_i8(w, idx, dst) } else { self.dequant_dmat_f16(w, idx, dst) }
-    }
-
-    /// LUMA_PF_M1_I8: x[n][ldx] times the EXL3 dense matrix `idx` of w's batch on the int8 tensor cores: `w8` its int8 codes
-    /// (dequant_dmat_i8; None: dequantized into pb.w16 here), `pack` the kernel that makes x int8 (its rounding and type).
-    /// The int32 products pass through pb.tmp in slices of rows that stay in L2.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_m1_i8(&self, pb: &PrefillBufs, w: &DMat, idx: usize, w8: Option<u64>, pack: &str, x: u64, ldx: usize, out: DenseOut, n: usize) -> Result<()> {
-        let g = &self.g;
-        let m1 = w.m1.as_ref().unwrap();
-        let (k, nn) = (m1.k, m1.n);
-        let base = w.buf.ptr + (idx * m1.stride()) as u64;
-        let suh = base + crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let svh = suh + 2 * k as u64;
-        let w8 = match w8 {
-            Some(p) => p,
-            None => {
-                self.dequant_dmat_i8(w, idx, pb.w16.ptr)?;
-                pb.w16.ptr
-            }
-        };
-        let (xq, sc) = (pb.act16.ptr, pb.act16.ptr + (pb.sub * k) as u64);
-        let warps = [1, 2, 4].map(|t| (k / 128).div_ceil(t)).into_iter().find(|&w| w <= 20).unwrap();
-        g.launch(self.k[pack], (n as u32, 1, 1), 32 * warps as u32, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(xq), Arg::P(suh), Arg::P(sc), Arg::I(k as i32)])?;
-        const SLICE: usize = 72 << 20;
-        let rows = (SLICE.min(pb.tmp.bytes) / (nn * 4)).max(4);
-        let rows = 1usize << rows.ilog2();
-        for r0 in (0..n).step_by(rows) {
-            let nr = rows.min(n - r0);
-            // (gemm_i8 takes multiples of 4 rows: those past n multiply what act16 holds, and nobody reads them)
-            g.gemm_i8(xq + (r0 * k) as u64, w8, pb.tmp.ptr, nr.next_multiple_of(4), k, nn, nn)?;
-            let grid = (((nn / 128 * nr) as u32).div_ceil(4), 1, 1);
-            let scr = sc + (r0 * 4) as u64;
-            match out {
-                DenseOut::F32 { y, ldy } => {
-                    g.launch(self.k["t16_post_ld_i8_v4"], grid, 128, 0, &[Arg::P(pb.tmp.ptr), Arg::P(scr), Arg::P(y + (r0 * ldy * 4) as u64), Arg::I(ldy as i32), Arg::P(svh), Arg::I(nn as i32), Arg::I(nr as i32)])?;
-                }
-                DenseOut::Q { y, ldy, pos, compressed } => {
-                    let (f, c) = (if compressed { &self.freqs.1 } else { &self.freqs.0 }, &self.m.cfg);
-                    g.launch(
-                        self.k["q_post_rope_i8"],
-                        grid,
-                        128,
-                        0,
-                        &[Arg::P(pb.tmp.ptr), Arg::P(scr), Arg::I(nn as i32), Arg::P(svh), Arg::P(f.ptr), Arg::P(pos + (r0 * 4) as u64), Arg::P(y + (r0 * ldy * 2) as u64), Arg::I(nr as i32), Arg::I(nn as i32), Arg::I(ldy as i32), Arg::I(c.head_dim as i32), Arg::I(c.rope_dim as i32)],
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Dequantize one DMat (or batch entry `idx` of an EXL3 dense batch) to F16 at `dst`.
-    fn dequant_dmat_f16(&self, w: &DMat, idx: usize, dst: u64) -> Result<()> {
-        let g = &self.g;
-        if let Some(m1) = &w.m1 {
-            let (k, nn) = (m1.k, m1.n);
-            let base = w.buf.ptr + (idx * m1.stride()) as u64;
-            let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
-            return g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(dst), Arg::I(nn as i32), Arg::I(k as i32)]);
-        }
-        if let Some((hi, sc, d)) = &w.q6 {
-            let kk = w.cols;
-            return g.launch(self.k["dequant_q6p_f16"], ((kk as u32).div_ceil(256), w.rows as u32, 1), 256, 0, &[Arg::P(w.buf.ptr), Arg::P(hi.ptr), Arg::P(sc.ptr), Arg::P(d.ptr), Arg::P(dst), Arg::I(w.rows as i32), Arg::I(kk as i32)]);
-        }
-        let (wp, sp, id) = w.ptrs(0);
-        self.dequant16(id, wp, sp, dst, w.rows, w.cols)
-    }
-
-    /// GEMM using a pre-dequantized F16 weight matrix at `w16` (does not touch pb.w16).
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_w16(&self, pb: &PrefillBufs, w: &DMat, idx: usize, w16: u64, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        let g = &self.g;
-        if let Some(m1) = &w.m1 {
-            let (k, nn) = (m1.k, m1.n);
-            let base = w.buf.ptr + (idx * m1.stride()) as u64;
-            let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-            let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-            if pf_t16_fuse() && k % 128 == 0 {
-                g.launch(self.k["pack_t16_pre"], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-            } else {
-                g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-                g.launch(self.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(pb.act16.ptr), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-            }
-            return self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.act16.ptr, w16, y, ldy, base + tb + 2 * k as u64, n, k, nn, pf_t16_fuse());
-        }
-        let mut xin = x;
-        if w.act_fp8 {
-            let nx = n * w.cols;
-            g.launch(self.k["fake_fp8_copy"], ((nx as u32 / 32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.tmp.ptr), Arg::I(nx as i32)])?;
-            xin = pb.tmp.ptr;
-        }
-        if ldx == w.cols {
-            let nx = n * w.cols;
-            g.launch(self.k["to_f16"], ((nx as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xin), Arg::P(pb.act16.ptr), Arg::I(nx as i32)])?;
-        } else {
-            g.launch(self.k["pack_f16"], ((w.cols as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(xin), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(w.cols as i32)])?;
-        }
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, w16, y, n, w.cols, w.rows, ldy)
-    }
-
-    /// LUMA_PF_Q_BF16: q_b's GEMM from a pre-dequantized f16 weight (`w16`) with the fused q epilogue (f16 output ->
-    /// t16 post -> forward RoPE -> bf16 q). Same pack_t16_pre and GEMM as `gemm_w16`, same bits.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_w16_q_bf16(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, w16: u64, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
-        let g = &self.g;
-        let (k, nn) = (m1.k, m1.n);
-        let base = w.buf.ptr;
-        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-        g.launch(self.k["pack_t16_pre"], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        g.gemm_f16h_c16(pb.act16.ptr, w16, pb.tmp.ptr, n, k, nn, nn)?;
-        self.q_post_rope_bf16(w, m1, pb.tmp.ptr, y, ldy, n, pos, compressed)
-    }
-
-    /// LUMA_PF_Q_BF16: q_b's GEMM without `LUMA_PF_ONCE_DQ` (dequantizes the layer's matrix into pb.w16 first), with
-    /// the same fused q epilogue. Same sequence as `gemm_m1_pack`.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_m1_q_bf16(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
-        let g = &self.g;
-        let (k, nn) = (m1.k, m1.n);
-        let base = w.buf.ptr;
-        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-        g.launch(self.k["pack_t16_pre"], wgrid(k), 128, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
-        g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
-        g.gemm_f16h_c16(pb.act16.ptr, pb.w16.ptr, pb.tmp.ptr, n, k, nn, nn)?;
-        self.q_post_rope_bf16(w, m1, pb.tmp.ptr, y, ldy, n, pos, compressed)
-    }
-
-    /// LUMA_PF_Q_BF16: `qwp_f16_f32` + `t16_post_ld_v4` + forward `rope_pos` + bf16 pack in one kernel.
-    #[allow(clippy::too_many_arguments)]
-    fn q_post_rope_bf16(&self, w: &DMat, m1: &M1Dense, scratch: u64, y: u64, ldy: usize, n: usize, pos: u64, compressed: bool) -> Result<()> {
-        let (k, nn) = (m1.k, m1.n);
-        let svh = w.buf.ptr + crate::t16::trellis_bytes(m1.k2, k, nn) as u64 + 2 * k as u64;
-        let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-        let c = &self.m.cfg;
-        let grid = ((n * (nn >> 7)) as u32).div_ceil(4);
-        self.g.launch(self.k["q_post_rope_bf16"], (grid, 1, 1), 128, 0, &[
-            Arg::P(scratch), Arg::I(nn as i32), Arg::P(svh), Arg::P(f.ptr), Arg::P(pos),
-            Arg::P(y), Arg::I(n as i32), Arg::I(nn as i32), Arg::I(ldy as i32), Arg::I(c.head_dim as i32), Arg::I(c.rope_dim as i32),
-        ])
-    }
-
-    /// Pre-dequantize all dense matrices needed for layer `li`'s attention passes into pb.w16 (returns None if
-    /// disabled, single-pass, i8-prefill active on non-EXL3 q_b/o_b, or total exceeds pb.w16).
-    fn build_attn_w16(&self, pb: &PrefillBufs, li: usize, kv_end: usize, tn: usize) -> Result<Option<AttnW16>> {
-        if !pf_once_dq() {
-            return Ok(None);
-        }
-        let c = &self.m.cfg;
-        let l = &self.layers[li];
-        let need_full = kv_end < tn;
-        if need_full {
-            let i8_on = prefill_i8();
-            if i8_on && ((prefill_i8_skip() & I8_QB == 0 && l.q_b.m1.is_none()) || (prefill_i8_skip() & I8_OB == 0 && l.o_b.m1.is_none())) {
-                return Ok(None);
-            }
-            if l.o_a.m1.is_none() {
-                return Ok(None);
-            }
-        }
-        let ratio = self.m.layers[li].ratio;
-        let compressed = ratio > 0;
-        let is_src = compressed && c.kv_sources.contains(&li);
-        let is_idx = compressed && c.index_sources.contains(&li);
-        let mut off = 0usize;
-        let mut alloc = |bytes: usize| -> Option<u64> {
-            let b = bytes.div_ceil(256) * 256;
-            if off + b > pb.w16.bytes {
-                return None;
-            }
-            let p = pb.w16.ptr + off as u64;
-            off += b;
-            Some(p)
-        };
-        let dmat_bytes = |w: &DMat| if let Some(m1) = &w.m1 { m1.k * m1.n * 2 } else { w.rows * w.cols * 2 };
-        let Some(kv) = alloc(dmat_bytes(&l.kv)) else { return Ok(None) };
-        let (mut q_a, mut q_b, mut o_b) = (0u64, 0u64, 0u64);
-        let mut o_a = vec![];
-        if need_full {
-            let (Some(p_qa), Some(p_qb), Some(p_ob)) = (alloc(dmat_bytes(&l.q_a)), alloc(dmat_bytes(&l.q_b)), alloc(dmat_bytes(&l.o_b))) else {
-                return Ok(None);
-            };
-            (q_a, q_b, o_b) = (p_qa, p_qb, p_ob);
-            let m1 = l.o_a.m1.as_ref().unwrap();
-            for _ in 0..c.o_groups {
-                let Some(p) = alloc(m1.k * m1.n * 2) else { return Ok(None) };
-                o_a.push(p);
-            }
-        }
-        let (mut comp_kv, mut comp_gate, mut idx_k, mut idx_q_b, mut idx_proj) = (0u64, 0u64, 0u64, 0u64, 0u64);
-        if is_src {
-            let Some(p) = alloc(dmat_bytes(l.comp_kv.as_ref().unwrap())) else { return Ok(None) };
-            comp_kv = p;
-            if ratio > 1 {
-                let Some(p) = alloc(dmat_bytes(l.comp_gate.as_ref().unwrap())) else { return Ok(None) };
-                comp_gate = p;
-            }
-            if is_idx {
-                let Some(p) = alloc(dmat_bytes(l.idx_k.as_ref().unwrap())) else { return Ok(None) };
-                idx_k = p;
-            }
-        }
-        if is_idx && need_full {
-            let (Some(p_iq), Some(p_ip)) = (alloc(dmat_bytes(l.idx_q_b.as_ref().unwrap())), alloc(dmat_bytes(l.idx_proj.as_ref().unwrap()))) else {
-                return Ok(None);
-            };
-            (idx_q_b, idx_proj) = (p_iq, p_ip);
-        }
-        // All matrices fit in pb.w16 — dequantize each once!
-        self.dequant_dmat_f16(&l.kv, 0, kv)?;
-        if need_full {
-            self.dequant_dmat_f16(&l.q_a, 0, q_a)?;
-            self.dequant_dmat(&l.q_b, 0, q_b, I8_QOB | I8_M1_QB)?;
-            self.dequant_dmat(&l.o_b, 0, o_b, I8_QOB | I8_M1_OB)?;
-            for (gi, &p) in o_a.iter().enumerate() {
-                self.dequant_dmat(&l.o_a, gi, p, I8_OSH)?;
-            }
-        }
-        if comp_kv != 0 {
-            self.dequant_dmat_f16(l.comp_kv.as_ref().unwrap(), 0, comp_kv)?;
-        }
-        if comp_gate != 0 {
-            self.dequant_dmat_f16(l.comp_gate.as_ref().unwrap(), 0, comp_gate)?;
-        }
-        if idx_k != 0 {
-            self.dequant_dmat_f16(l.idx_k.as_ref().unwrap(), 0, idx_k)?;
-        }
-        if idx_q_b != 0 {
-            self.dequant_dmat_f16(l.idx_q_b.as_ref().unwrap(), 0, idx_q_b)?;
-        }
-        if idx_proj != 0 {
-            self.dequant_dmat_f16(l.idx_proj.as_ref().unwrap(), 0, idx_proj)?;
-        }
-        Ok(Some(AttnW16 { q_a, q_b, kv, o_a, o_b, comp_kv, comp_gate, idx_k, idx_q_b, idx_proj }))
-    }
-
-    /// EXL3 dense matrix `idx` of w's batch on f16 inputs a16 [n][k] (transformed in place):
-    /// y = had128(had128(a16 * suh) @ W_inner) * svh as T16's prefill does it (t16_pre, gemm_f16 on W_inner^T from
-    /// dequant_m1x_f16, t16_post with y's row stride)
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_m1_f16(&self, pb: &PrefillBufs, w: &DMat, m1: &M1Dense, idx: usize, a16: u64, y: u64, ldy: usize, n: usize) -> Result<()> {
-        let g = &self.g;
-        let (k, nn) = (m1.k, m1.n);
-        let base = w.buf.ptr + (idx * m1.stride()) as u64;
-        let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-        let wgrid = |cols: usize| (((cols / 128 * n) as u32).div_ceil(4), 1, 1);
-        g.launch(self.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(a16), Arg::P(a16), Arg::P(base + tb), Arg::I(k as i32), Arg::I(n as i32)])?;
-        let kn = if pf_once_dq() && m1.k2 == 12 { "dequant_m1x_f16_opt" } else { "dequant_m1x_f16" };
-        g.launch(self.k[kn], ((k as u32).div_ceil(512), (nn / 16) as u32, 1), 512, 0, &[Arg::I(m1.k2 as i32), Arg::P(base), Arg::P(pb.w16.ptr), Arg::I(nn as i32), Arg::I(k as i32)])?;
-        self.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, a16, pb.w16.ptr, y, ldy, base + tb + 2 * k as u64, n, k, nn, pf_t16_fuse())
-    }
-
-    /// y[n][ldy] = x[n][ldx] (cols 0..k) . W[r0..r0+rows]^T in int8 (LUMA_PREFILL_I8): x per token and W
-    /// per row on int8 levels, s8 x s8 -> s32 (cuBLAS), scaled in place. Only for q_b, o_b and the Engram projection,
-    /// where that measured free (held-out KL unchanged); the shared expert, o_a and the small attention / indexer
-    /// matrices cost +0.005-0.007 KL and stay f16. f16 (gemm_group) when a dimension is not a multiple of 4 or `which`
-    /// (I8_QB / I8_OB / I8_ENG) is in LUMA_PREFILL_I8_SKIP.
-    #[allow(clippy::too_many_arguments)]
-    fn gemm8(&self, pb: &PrefillBufs, which: u8, w: &DMat, r0: usize, rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        if !prefill_i8() || prefill_i8_skip() & which != 0 || n % 4 != 0 || k % 4 != 0 || rows % 4 != 0 || ldy % 4 != 0 || w.act_fp8 || rows > 32768 || n > pb.sub || w.m1.is_some() {
-            // whole matrices through gemm (it applies act_fp8's activation rounding; gemm_group does not)
-            return if r0 == 0 && rows == w.rows && k == w.cols && ldx == w.cols && ldy == w.rows {
-                self.gemm(pb, w, x, y, n)
-            } else {
-                self.gemm_group(pb, w, r0, rows, k, x, ldx, y, ldy, n)
-            };
-        }
-        let g = &self.g;
-        let (act, wq) = (pb.act16.ptr, pb.w16.ptr);
-        let (sw, sx) = (pb.i8d.ptr, pb.i8d.ptr + 32768 * 4);
-        g.launch(self.k["quant_rows_i8"], (n as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(act), Arg::P(sx), Arg::I(k as i32)])?;
-        match w.q6.as_ref() {
-            Some((hi, sc, d)) => {
-                let kk = w.cols;
-                g.launch(self.k["dequant_q6p_i8_rows"], (rows as u32, 1, 1), 256, 0, &[Arg::P(w.buf.ptr + (r0 * kk / 2) as u64), Arg::P(hi.ptr + (r0 * kk / 4) as u64), Arg::P(sc.ptr + (r0 * kk / 16) as u64), Arg::P(d.ptr + (r0 * kk / 256 * 2) as u64), Arg::P(wq), Arg::P(sw), Arg::I(kk as i32)])?;
-            }
-            None => {
-                let (wp, sp, id) = w.ptrs(r0);
-                g.launch(self.k["dequant_i8_rows"], (rows as u32, 1, 1), 256, 0, &[Arg::I(id), Arg::P(wp), Arg::P(sp), Arg::P(wq), Arg::P(sw), Arg::I(rows as i32), Arg::I(k as i32)])?;
-            }
-        }
-        g.gemm_i8(act, wq, y, n, k, rows, ldy)?;
-        g.launch(self.k["scale_i32_rows"], ((rows as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(y), Arg::I(ldy as i32), Arg::I(rows as i32), Arg::P(sx), Arg::P(sw)])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_raw(&self, pb: &PrefillBufs, ty: i32, wp: u64, sp: u64, rows: usize, cols: usize, act_fp8: bool, x: u64, y: u64, n: usize) -> Result<()> {
-        let g = &self.g;
-        let nx = n * cols;
-        let mut xin = x;
-        if act_fp8 {
-            g.launch(self.k["fake_fp8_copy"], ((nx as u32 / 32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(x), Arg::P(pb.tmp.ptr), Arg::I(nx as i32)])?;
-            xin = pb.tmp.ptr;
-        }
-        g.launch(self.k["to_f16"], ((nx as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xin), Arg::P(pb.act16.ptr), Arg::I(nx as i32)])?;
-        self.dequant16(ty, wp, sp, pb.w16.ptr, rows, cols)?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, cols, rows, rows)
-    }
-
-    fn hc_mixes_rows(&self, fnw: &(DMat, Buf, Buf), h: u64, out: u64, n: usize) -> Result<()> {
-        let c = &self.m.cfg;
-        // 12 tokens x 12 mixes per block (hc_dots_t12m12: fn read from L2 once per 12 tokens, identical dots);
-        // LUMA_HC_DOTS_T=1: one token per block (hc_dots_t); LUMA_HC_OLD=1: one block per mix
-        static OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUMA_HC_OLD").is_some());
-        static ONE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUMA_HC_DOTS_T").is_some());
-        let args = [Arg::P(fnw.0.buf.ptr), Arg::P(h), Arg::P(out), Arg::I((c.hc * c.dim) as i32), Arg::F(c.eps), Arg::I(n as i32)];
-        if *OLD {
-            self.g.launch(self.k["hc_dots"], (24, n as u32, 1), 256, 0, &args[..5])?;
-        } else if *ONE {
-            self.g.launch(self.k["hc_dots_t"], (1, n as u32, 1), 256, 0, &args[..5])?;
-        } else {
-            self.g.launch(self.hk("hc_dots_t12m12", "hc_dots_t12m12_hb"), (2, (n as u32).div_ceil(12), 1), 256, 0, &args)?;
-        }
-        self.g.launch(self.k["hc_finish_w"], ((n as u32).div_ceil(4), 1, 1), 128, 0, &[Arg::P(out), Arg::P(fnw.1.ptr), Arg::P(fnw.2.ptr), Arg::F(c.hc_eps), Arg::I(c.sinkhorn_iters as i32), Arg::I(n as i32)])
-    }
-
-    pub(super) fn rms_rows(&self, x: u64, w: &Buf, out: u64, n: usize, rows: usize, round: bool) -> Result<()> {
-        self.g.launch(self.k["rmsnorm"], (rows as u32, 1, 1), 1024, 0, &[Arg::P(x), Arg::P(w.ptr), Arg::P(out), Arg::I(n as i32), Arg::I(n as i32), Arg::I(n as i32), Arg::F(self.m.cfg.eps), Arg::I(round as i32)])
-    }
-
-    fn rope_rows(&self, x: u64, heads: usize, hd: usize, compressed: bool, pos: u64, rows: usize, inverse: bool) -> Result<()> {
-        let f = if compressed { &self.freqs.1 } else { &self.freqs.0 };
-        self.g.launch(self.k["rope_pos"], (rows as u32, 1, 1), 256, 0, &[Arg::P(x), Arg::P(f.ptr), Arg::I(heads as i32), Arg::I(hd as i32), Arg::I(self.m.cfg.rope_dim as i32), Arg::I((heads * hd) as i32), Arg::P(pos), Arg::I(inverse as i32)])
-    }
-
     /// Prefill `tokens` at positions self.pos.. ; `last` = this chunk ends the prompt (run the decoder tail and
     /// return the logits of the final token).
     pub fn prefill_chunk(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool) -> Result<Option<Vec<f32>>> {
@@ -2802,7 +2361,9 @@ impl GpuModel<'_> {
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
         self.ensure_kv(self.pos + tokens.len())?;
-        self.split_stale(self.pos);
+        if self.split.is_some() && !self.rows_ok(tokens.len()) {
+            self.split_stale(self.pos);
+        }
         // Keep ownership outside all fallible layer work. Kernels/copies can still reference these pinned
         // buffers on an early return, including returns before the CPU caller starts or after it joins.
         let mut hybrid = self.hybrid.take();
@@ -2835,7 +2396,9 @@ impl GpuModel<'_> {
         let c = &m.cfg;
         let (d, hc, nh, w) = (c.dim, c.hc, c.n_heads, c.window);
         let tn = tokens.len();
-        assert!(tn <= pb.tmax);
+        // LUMA_PF_ROWS: the chunk's rows dealt over the cards (cards.rs)
+        let by_rows = !all_logits && pb.all.is_some() && tn <= pb.chunk && self.rows_ok(tn);
+        assert!(by_rows || tn <= pb.tmax);
         self.pre_plan.clear();
         let p0 = self.pos;
         // LUMA_PREFILL_PIN: its ring (once)
@@ -2857,7 +2420,7 @@ impl GpuModel<'_> {
                 old.ev_emb.iter().for_each(|e| e.destroy());
                 self.chunk_in = None;
             }
-            self.chunk_in = Some(ChunkIn::new(g, tn.max(pb.tmax), d)?);
+            self.chunk_in = Some(ChunkIn::new(g, tn.max(pb.chunk), d)?);
         }
         // the pinned buffers stay the model's (an error below cannot free them under a DMA); this chunk writes them only
         // here, after their previous copies are done
@@ -2866,7 +2429,9 @@ impl GpuModel<'_> {
             g.event_sync(x.2)?;
         }
         // ---- the chunk's tables, made on the GPU: positions, window rows (ring slot or W + chunk row), the first hc mix
-        g.launch(self.k["prefill_tables"], (((tn * w.max(24)) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.pos.ptr), Arg::P(pb.winidx.ptr), Arg::P(pb.mix_f.ptr), Arg::I(p0 as i32), Arg::I(tn as i32), Arg::I(w as i32)])?;
+        if !by_rows {
+            g.launch(self.k["prefill_tables"], (((tn * w.max(24)) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.pos.ptr), Arg::P(pb.winidx.ptr), Arg::P(pb.mix_f.ptr), Arg::I(p0 as i32), Arg::I(tn as i32), Arg::I(w as i32)])?;
+        }
         // ---- image rows of this chunk (chunk-local ranges), embedding + engram history
         self.img_rows.clear();
         for (start, rows) in &self.images {
@@ -2907,7 +2472,7 @@ impl GpuModel<'_> {
             let lookback = c.engram_ngram - 1;
             let mut cur = pre.unwrap_or_else(|| {
                 let prior = ebase.min(lookback);
-                if first && self.images.is_empty() {
+                if first && self.images.is_empty() && !by_rows {
                     ahead = run_ahead(c, pb.sub, tn);
                 }
                 spawn_engram(m, self.engram_hist[ebase - prior..].to_vec(), prior, tn, None, ahead.map(|x| x.0))
@@ -2928,14 +2493,16 @@ impl GpuModel<'_> {
         // LUMA_PF_H_BF16: this chunk's h as bf16 (no image in the prompt)
         self.pf_hb = self.embed_bf16 && self.images.is_empty();
         anyhow::ensure!(!pb.narrow || self.pf_hb, "prefill: bf16 rows need a text prompt and a bf16 embedding table");
-        anyhow::ensure!(tn * hc * d * self.h_elem() <= pb.h.bytes, "prefill: {tn} rows of {}-byte hc streams exceed the buffer", self.h_elem());
+        anyhow::ensure!(by_rows || tn * hc * d * self.h_elem() <= pb.h.bytes, "prefill: {tn} rows of {}-byte hc streams exceed the buffer", self.h_elem());
         let g = &self.g;
         // embedding rows ([tn][dim], decoded on threads; image positions take their span row instead) into
         // pb.x (free until layer 0's hc_pre), broadcast to the hc streams of h on the GPU: the same values as building
         // [tn][hc][dim] on the host, without a host buffer hc times the size
         // f32 rows on the GPU: x, or the MoE sums' buffer where x holds bf16 (both free until layer 0)
         let dst = if pb.narrow { pb.a.ptr } else { pb.x.ptr };
-        if let Some(x) = cin.filter(|_| m.embed.ty == GType::F16 && self.img_rows.is_empty()) {
+        if by_rows {
+            // (`prefill_rows` deals them)
+        } else if let Some(x) = cin.filter(|_| m.embed.ty == GType::F16 && self.img_rows.is_empty()) {
             // a text prompt's f16 table: each distinct token's row as it is stored, expanded on the GPU to the same values
             let mut at = vec![0i32; m.embed.rows];
             emb.iter().enumerate().for_each(|(i, &r)| at[r as usize] = i as i32);
@@ -3044,7 +2611,14 @@ impl GpuModel<'_> {
         };
         let whole = Span { p0, tn, last, all_logits };
         let inputs = cin.map(|x| x.2);
-        if let Some((mid, upto)) = ahead {
+        // the rows `pb` ends with
+        let mut held = tn;
+        if by_rows {
+            held = self.prefill_rows(pb, tokens, last, &mut hybrid, erows, &mut report)?;
+            if last {
+                self.prefill_layers(pb, c.cand_layer..c.n_layers, Span { p0: p0 + tn - held, tn: held, last, all_logits }, &mut hybrid, erows, None, &mut |_| {})?;
+            }
+        } else if let Some((mid, upto)) = ahead {
             // up to layer `upto` the chunk runs as two, its first `mid` rows while the others' Engram rows are read; each
             // layer has both before the next whole one, so its caches are what one pass over the chunk leaves
             let e = c.engram_layers[0];
@@ -3071,17 +2645,20 @@ impl GpuModel<'_> {
         report(wide);
         let _ = nh;
         self.pos += tn;
+        if by_rows {
+            self.rows_done(held)?;
+        }
         if !last {
             self.g.sync()?;
             return Ok(None);
         }
         if let Some(n) = self.ds.as_mut() {
-            let t = n.window().min(tn);
+            let t = n.window().min(held);
             n.prompt(&self.g, p0 + tn - t, t)?;
         }
         let _ = all_logits;
         // logits of the final token (or of every token, `eval_logits`)
-        let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![tn - 1] };
+        let rows: Vec<usize> = if all_logits { (0..tn).collect() } else { vec![held - 1] };
         let mut out = vec![];
         for t in rows {
             let (mix, x) = (pb.mix_f.ptr + (t * 24 * 4) as u64, pb.attn_x(t, d));
@@ -3206,7 +2783,7 @@ impl GpuModel<'_> {
             // attention half, pb.sub rows per pass: a pass reads the earlier passes' rows only through the
             // window rows (pb.wins) and the compressed caches, which every pass appends to in row order
             let tq = std::time::Instant::now();
-            let attn_w16 = if tn - r0 > pb.sub { self.build_attn_w16(pb, li, kv_end, tn)? } else { None };
+            let attn_w16 = if tn - r0 > pb.sub { self.dense().build_attn_w16(pb, &LayerW::from(&self.layers[li]), li, kv_end, tn)? } else { None };
             if routed {
                 self.route_host_for(pb, (tn - kv_end) * c.top_k)?;
             }
@@ -3230,7 +2807,7 @@ impl GpuModel<'_> {
                     }
                 }
                 if nf > 0 {
-                    self.hc_mixes_rows(&l.hc_attn, self.h_row(pb, f0), frow(pb.mix_a.ptr, 24), nf)?;
+                    self.dense().hc_mixes_rows(&l.hc_attn, self.h_row(pb, f0), frow(pb.mix_a.ptr, 24), nf)?;
                 }
                 if fuse_hc {
                     self.g.launch(
@@ -3300,7 +2877,7 @@ impl GpuModel<'_> {
             if !fuse_ffn_in {
                 self.g.launch(self.hk("hc_pre", "hc_pre_hb"), (n as u32, 1, 1), 256, 0, &[Arg::P(self.h_row(pb, r0)), Arg::P(hrow(pb.mix_a.ptr, 24)), Arg::I(0), Arg::P(hrow(pb.x.ptr, d)), Arg::I(d as i32)])?;
             }
-            self.hc_mixes_rows(&l.hc_ffn, self.h_row(pb, r0), hrow(pb.mix_f.ptr, 24), n)?;
+            self.dense().hc_mixes_rows(&l.hc_ffn, self.h_row(pb, r0), hrow(pb.mix_f.ptr, 24), n)?;
             if !fuse_ffn_in {
                 self.rms_rows(hrow(pb.x.ptr, d), &l.ffn_norm, hrow(pb.x.ptr, d), d, n, true)?;
             }
@@ -3338,14 +2915,14 @@ impl GpuModel<'_> {
         let use_i8 = prefill_i8() && prefill_i8_skip() & I8_ENG == 0 && kvw.cols % 4 == 0 && kvw.rows % 4 == 0 && !kvw.act_fp8 && kvw.rows <= 32768 && kvw.m1.is_none();
         let eng_cached = pf_once_dq() && tn > pb.sub && !use_i8 && kvw.m1.is_none() && !kvw.act_fp8 && kvw.rows * kvw.cols * 2 <= pb.w16.bytes;
         if eng_cached {
-            self.dequant_dmat_f16(kvw, 0, pb.w16.ptr)?;
+            self.dense().dequant_dmat_f16(kvw, 0, pb.w16.ptr)?;
         }
         let run_pass = |s: &Self, s0: usize, ns: usize| -> Result<()> {
             let l = &s.layers[li];
             let kvw = l.engram_kv.as_ref().unwrap();
             let fit = pb.w16.bytes / (kvw.cols * 2);
             if eng_cached {
-                s.gemm_w16(pb, kvw, 0, pb.w16.ptr, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
+                s.dense().gemm_w16(pb, kvw, 0, pb.w16.ptr, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
             } else if fit < kvw.rows && kvw.m1.is_none() {
                 // the matrix's rows in groups (not `gemm_group`: its scratch is tmp, which their output fills)
                 let (step, nx) = (fit / 1024 * 1024, ns * kvw.cols);
@@ -3360,14 +2937,14 @@ impl GpuModel<'_> {
                 for r0 in (0..kvw.rows).step_by(step) {
                     let (nr, y) = (step.min(kvw.rows - r0), pb.tmp.ptr + (r0 * 4) as u64);
                     if use_i8 {
-                        s.gemm8(pb, I8_ENG, kvw, r0, nr, kvw.cols, pb.o.ptr, kvw.cols, y, kvw.rows, ns)?;
+                        s.dense().gemm8(pb, I8_ENG, kvw, r0, nr, kvw.cols, pb.o.ptr, kvw.cols, y, kvw.rows, ns)?;
                         continue;
                     }
-                    s.dequant_rows_f16(kvw, r0, nr, pb.w16.ptr)?;
+                    s.dense().dequant_rows_f16(kvw, r0, nr, pb.w16.ptr)?;
                     s.g.gemm_f16(pb.act16.ptr, pb.w16.ptr, y, ns, kvw.cols, nr, kvw.rows)?;
                 }
             } else {
-                s.gemm8(pb, I8_ENG, kvw, 0, kvw.rows, kvw.cols, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
+                s.dense().gemm8(pb, I8_ENG, kvw, 0, kvw.rows, kvw.cols, pb.o.ptr, kvw.cols, pb.tmp.ptr, kvw.rows, ns)?;
             }
             let hs = s.h_row(pb, s0);
             s.ablate_rows(li, ABL_ENGRAM, pb.tmp.ptr + (c.hc * c.dim * 4) as u64, ns, kvw.rows, false, false)?;
@@ -3449,7 +3026,7 @@ impl GpuModel<'_> {
                             let at = pb.a.ptr + (ubuf.len() * 2 + s0 * per * 4) as u64;
                             s.g.launch(s.k["engram_gather"], (((w / 8) as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.a.ptr), Arg::P(at), Arg::P(pb.act16.ptr), Arg::I(per as i32), Arg::I(hd as i32)])?;
                         } else {
-                            s.dequant16(GType::BF16 as u32 as i32, pb.o.ptr, 0, pb.act16.ptr, ns, w)?;
+                            s.dense().dequant16(GType::BF16 as u32 as i32, pb.o.ptr, 0, pb.act16.ptr, ns, w)?;
                         }
                         let hs = s.h_row(pb, s0);
                         let has_eng_abl = s.ablate.get(li).and_then(|v| v[ABL_ENGRAM].as_ref()).filter(|_| s.ablate_on).is_some();
@@ -3533,6 +3110,15 @@ impl GpuModel<'_> {
         Ok(())
     }
 
+    pub(super) fn rms_rows(&self, x: u64, w: &Buf, out: u64, n: usize, rows: usize, round: bool) -> Result<()> {
+        self.dense().rms_rows(x, w, out, n, rows, round)
+    }
+
+    /// GPU0 as the dense half's passes use it
+    fn dense(&self) -> Dense<'_> {
+        Dense { m: self.m, g: &self.g, k: &self.k, freqs: &self.freqs, topk: &self.topk, idx_fp4: self.idx_fp4, hb: self.pf_hb }
+    }
+
     /// Chunk rows r0..r0+n of layer `li` (`first`: the layer's first pass in this chunk).
     /// The rows before `f0` get just what later layers and tokens read of them (window KV, compressed latents, index keys);
     /// the rows from it on, which may be none, the attention too
@@ -3540,412 +3126,80 @@ impl GpuModel<'_> {
     fn prefill_attention(&mut self, pb: &PrefillBufs, li: usize, r0: usize, n: usize, tn: usize, p0: usize, first: bool, f0: usize, aw: Option<&AttnW16>) -> Result<()> {
         let m = self.m;
         let c = &m.cfg;
-        let (d, hd, nh, w) = (c.dim, c.head_dim, c.n_heads, c.window);
+        let (d, hd, w) = (c.dim, c.head_dim, c.window);
         let ratio = m.layers[li].ratio;
         let compressed = ratio > 0;
         let nf = r0 + n - f0;
         let rowf = |base: u64, width: usize| base + (f0 * width * 4) as u64;
         let x = pb.attn_x(r0, d);
         let xf = x + ((f0 - r0) * d * 4) as u64;
-        let (posr, posf) = (pb.pos.ptr + (r0 * 4) as u64, rowf(pb.pos.ptr, 1));
-        let l = &self.layers[li];
-        // LUMA_PF_Q_BF16: q_b output stays bf16 when the fast attention kernel (single bf16 q) will read it.
-        let q_bf16 = nf > 8
-            && pf_q_bf16()
-            && pf_t16_fuse()
-            && pb.attn_tc.fast
-            && ds_pf_fp16_acc() >= 2
-            && l.q_b.m1.as_ref().is_some_and(|m1| {
-                m1.batch == 1
-                    && m1.k == l.q_b.cols
-                    && m1.k % 128 == 0
-                    && m1.n == l.q_b.rows
-                    && m1.n == nh * hd
-                    && m1.n % 128 == 0
-                    && hd % 4 == 0
-                    && c.rope_dim % 4 == 0
-                    && c.rope_dim <= hd
-                    && (hd - c.rope_dim) % 4 == 0
-                    && nf * m1.n * 2 <= pb.tmp.bytes
-            });
+        let (dn, l) = (self.dense(), LayerW::from(&self.layers[li]));
+        let q_bf16 = dn.q_bf16(pb, &l, nf);
         if nf > 0 {
-            if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.q_a, 0, wc.q_a, xf, l.q_a.cols, pb.qr.ptr, l.q_a.rows, nf)?;
-            } else {
-                self.gemm(pb, &l.q_a, xf, pb.qr.ptr, nf)?;
-            }
-            self.rms_rows(pb.qr.ptr, &l.q_a_norm, pb.qr.ptr, c.q_lora, nf, true)?;
-            if dense_i8(&l.q_b, I8_QOB | I8_M1_QB) {
-                let (y, ldy) = (pb.q.ptr, l.q_b.rows);
-                let out = if q_bf16 { DenseOut::Q { y, ldy, pos: posf, compressed } } else { DenseOut::F32 { y, ldy } };
-                self.gemm_m1_i8(pb, &l.q_b, 0, aw.map(|a| a.q_b), "pack_t16_pre_i8", pb.qr.ptr, l.q_b.cols, out, nf)?;
-                if !q_bf16 {
-                    self.rope_rows(y, nh, hd, compressed, posf, nf, false)?;
-                }
-            } else if q_bf16 {
-                let m1 = l.q_b.m1.as_ref().unwrap();
-                if let Some(wc) = aw {
-                    self.gemm_w16_q_bf16(pb, &l.q_b, m1, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf, posf, compressed)?;
-                } else {
-                    self.gemm_m1_q_bf16(pb, &l.q_b, m1, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf, posf, compressed)?;
-                }
-            } else {
-                if let Some(wc) = aw {
-                    self.gemm_w16(pb, &l.q_b, 0, wc.q_b, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf)?;
-                } else {
-                    self.gemm8(pb, I8_QB, &l.q_b, 0, l.q_b.rows, l.q_b.cols, pb.qr.ptr, l.q_b.cols, pb.q.ptr, l.q_b.rows, nf)?;
-                }
-                self.rope_rows(pb.q.ptr, nh, hd, compressed, posf, nf, false)?;
-            }
+            dn.queries(pb, &l, xf, rowf(pb.pos.ptr, 1), nf, compressed, q_bf16, aw)?;
         }
-        let l = &self.layers[li];
-        if let Some(wc) = aw {
-            self.gemm_w16(pb, &l.kv, 0, wc.kv, x, l.kv.cols, pb.kv.ptr, l.kv.rows, n)?;
-        } else {
-            self.gemm(pb, &l.kv, x, pb.kv.ptr, n)?;
-        }
-        self.rms_rows(pb.kv.ptr, &l.kv_norm, pb.kv.ptr, hd, n, false)?;
-        self.rope_rows(pb.kv.ptr, 1, hd, compressed, posr, n, false)?;
-        self.fake_fp8(pb.kv.ptr, n * hd)?;
+        dn.window_kv(pb, &l, x, r0, n, compressed, aw)?;
         // combined window rows: [ring (W) | chunk rows]; this pass covers chunk rows r0..r0+n. The ring part is the
-        // ring as it was before the chunk: copied on the first pass only (ring_scatter below updates the ring)
+        // ring as it was before the chunk: copied on the first pass only (`to_ring` below updates the ring)
         if first {
-            self.g.dtod(pb.wins.ptr, l.window.ptr, w * hd * 2)?;
+            self.g.dtod(pb.wins.ptr, l.s.window.ptr, w * hd * 2)?;
         }
-        self.store_bf16(pb.kv.ptr, pb.wins.ptr + ((w + r0) * hd * 2) as u64, n * hd)?;
         // the ring keeps the newest W positions for decode
-        self.g.launch(self.k["ring_scatter"], (n as u32, 1, 1), 128, 0, &[Arg::P(pb.wins.ptr + ((w + r0) * hd * 2) as u64), Arg::P(l.window.ptr), Arg::I((p0 + r0) as i32), Arg::I(n as i32), Arg::I(w as i32), Arg::I(hd as i32)])?;
-        let mut kcomp = 0usize;
+        dn.to_ring(dn.win_row(pb, r0), l.s.window.ptr, p0 + r0, n)?;
         if compressed {
-            let is_src = c.kv_sources.contains(&li);
-            let mut new_lat = 0usize; // latents appended by this chunk (pre-RoPE copies in pb.lat)
-            let mut lat_pos: Vec<i32> = vec![];
-            let mut lat_lin: (i32, i32) = (0, 1);
-            if is_src {
-                let l = &self.layers[li];
-                let ck = l.comp_kv.as_ref().unwrap();
-                if ratio == 1 {
-                    if let Some(wc) = aw {
-                        self.gemm_w16(pb, ck, 0, wc.comp_kv, x, ck.cols, pb.lat.ptr, ck.rows, n)?;
-                    } else {
-                        self.gemm(pb, ck, x, pb.lat.ptr, n)?;
-                    }
-                    self.rms_rows(pb.lat.ptr, l.comp_norm.as_ref().unwrap(), pb.lat.ptr, hd, n, false)?;
-                    new_lat = n;
-                    lat_lin = ((p0 + r0) as i32, 1);
-                    if !pf_idx_clean() {
-                        lat_pos = (0..n).map(|t| (p0 + r0 + t) as i32).collect();
-                    }
-                } else {
-                    let cg = l.comp_gate.as_ref().unwrap();
-                    if let Some(wc) = aw {
-                        self.gemm_w16(pb, ck, 0, wc.comp_kv, x, ck.cols, pb.ckv.ptr, ck.rows, n)?;
-                        self.gemm_w16(pb, cg, 0, wc.comp_gate, x, cg.cols, pb.csc.ptr, cg.rows, n)?;
-                    } else {
-                        self.gemm(pb, ck, x, pb.ckv.ptr, n)?;
-                        self.gemm(pb, cg, x, pb.csc.ptr, n)?;
-                    }
-                    let (ks, ss) = l.comp_state.as_ref().unwrap();
-                    let off = (p0 + r0) % 2; // 1: the first group's first token is in the carried state
-                    let total = off + n;
-                    let groups = total / 2;
-                    if groups > 0 {
-                        self.g.launch(self.k["compress_pairs"], (groups as u32, 1, 1), 512, 0, &[Arg::P(pb.ckv.ptr), Arg::P(pb.csc.ptr), Arg::P(ks.ptr), Arg::P(ss.ptr), Arg::I(off as i32), Arg::P(pb.lat.ptr), Arg::I(hd as i32)])?;
-                        self.rms_rows(pb.lat.ptr, l.comp_norm.as_ref().unwrap(), pb.lat.ptr, hd, groups, false)?;
-                    }
-                    // a trailing half group waits in the state (slot 0 = position with p % 2 == 0)
-                    if total % 2 == 1 {
-                        let last = n - 1;
-                        self.g.dtod(ks.ptr, pb.ckv.ptr + (last * hd * 4) as u64, hd * 4)?;
-                        self.g.dtod(ss.ptr, pb.csc.ptr + (last * hd * 4) as u64, hd * 4)?;
-                    }
-                    new_lat = groups;
-                    // group g ends at chunk row 2g + 1 - off: position p_end; the latent sits at p_end + 1 - ratio
-                    lat_lin = ((p0 + r0 - off) as i32, 2);
-                    if !pf_idx_clean() {
-                        lat_pos = (0..groups).map(|gi| (p0 + r0 + 2 * gi + 1 - off + 1 - 2) as i32).collect();
-                    }
-                }
+            let mut lat = Latents::default(); // latents appended by this chunk (pre-RoPE copies in pb.lat)
+            if c.kv_sources.contains(&li) {
+                let state = l.s.comp_state.as_ref().map_or((0, 0), |(k, s)| (k.ptr, s.ptr));
+                lat = dn.latents(pb, &l, ratio, state, x, p0 + r0, n, aw)?;
                 self.comp_src = li;
             }
             // index keys from this chunk's latents (owners), then queries for the full rows
             if c.index_sources.contains(&li) {
                 let tq = std::time::Instant::now();
-                if nf == 0 {
-                    self.prefill_index_keys(pb, li, new_lat, lat_lin, &lat_pos, aw)?;
-                } else {
-                    self.prefill_indexer(pb, li, xf, f0, nf, tn, p0, new_lat, lat_lin, &lat_pos, aw)?;
+                if c.kv_sources.contains(&li) {
+                    if lat.n > 0 {
+                        let (dn, l) = (self.dense(), LayerW::from(&self.layers[li]));
+                        let ((kc, ku), at) = (l.s.idx_codes.as_ref().unwrap(), l.s.n_idx * c.idx_dim);
+                        dn.index_keys(pb, &l, &lat, kc.ptr + at as u64, ku.ptr + (at / 32 * 4) as u64, aw)?;
+                        self.layers[li].n_idx += lat.n;
+                    }
+                    self.idxk_src = li;
+                }
+                if nf > 0 {
+                    let keys = self.layers[self.idxk_src].idx_codes.as_ref().map(|(k, u)| (k.ptr, u.ptr)).unwrap();
+                    self.dense().indexer(pb, &LayerW::from(&self.layers[li]), li, Queries { x: xf, r0: f0, n: nf, tn, p0, keys }, aw)?;
                 }
                 if self.prof.is_some() {
                     self.g.sync()?;
                     *self.prof.as_mut().unwrap().entry("prefill . indexer").or_default() += tq.elapsed().as_secs_f64();
                 }
             }
-            if new_lat > 0 {
-                self.fill_lat_pos(pb, new_lat, lat_lin, &lat_pos)?;
-                self.rope_rows(pb.lat.ptr, 1, hd, true, pb.ns.ptr, new_lat, false)?;
-                self.comp_append(li, pb.lat.ptr, new_lat)?;
+            if lat.n > 0 {
+                let l = &self.layers[li];
+                self.dense().comp_store(pb, &lat, l.comp_cache.as_ref().unwrap().ptr + (l.n_comp * comp_row_bytes(hd)) as u64)?;
+                self.layers[li].n_comp += lat.n;
             }
-            kcomp = c.idx_topk;
         }
         if nf == 0 {
             return Ok(());
         }
-        let l = &self.layers[li];
-        let comp_ptr = if kcomp > 0 { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
-        let cidx = rowf(pb.compidx.ptr, c.idx_topk);
+        let comp = if compressed { self.layers[self.comp_src].comp_cache.as_ref().unwrap().ptr } else { 0 };
         if self.prof.is_some() {
             self.g.sync()?;
         }
         let tq = std::time::Instant::now();
+        let at = Attend { r0: f0, n: nf, comp, compressed, q_bf16 };
         if nf > 8 {
-            // many queries: tensor-core kernel (5x the CUDA-core one at 4K tokens, same results to a bf16 step)
-            if q_bf16 {
-                pb.attn_tc.launch_bf16q(&self.g, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, nf, nh, hd)?;
-            } else {
-                pb.attn_tc.launch(&self.g, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr, nf, nh, hd)?;
-            }
+            self.dense().attend(pb, &LayerW::from(&self.layers[li]), at)?;
         } else {
-            self.sparse_attn_small(nf, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp_ptr, cidx, kcomp, l.sinks.ptr, pb.o.ptr)?;
+            let k = if compressed { c.idx_topk } else { 0 };
+            self.sparse_attn_small(nf, pb.q.ptr, pb.wins.ptr, rowf(pb.winidx.ptr, w), w, comp, rowf(pb.compidx.ptr, c.idx_topk), k, self.layers[li].sinks.ptr, pb.o.ptr)?;
         }
         if self.prof.is_some() {
             self.g.sync()?;
             *self.prof.as_mut().unwrap().entry("prefill . sparse_attn kernel").or_default() += tq.elapsed().as_secs_f64();
         }
-        let gsz = nh * hd / c.o_groups;
-        let fuse_oa_fp8 = pf_attn_fuse() && pf_t16_fuse() && l.o_a.m1.as_ref().is_some_and(|m1| m1.k == gsz && gsz % 128 == 0);
-        self.rope_rows(pb.o.ptr, nh, hd, compressed, posf, nf, true)?;
-        if !fuse_oa_fp8 {
-            self.fake_fp8(pb.o.ptr, nf * nh * hd)?;
-        }
-        // grouped output projection: group gi takes o[:, gi*gsz..] -> r[:, gi*olora..]; done as per-group GEMMs
-        for gi in 0..c.o_groups {
-            let (xin, yout) = (pb.o.ptr + (gi * gsz * 4) as u64, pb.r.ptr + (gi * c.o_lora * 4) as u64);
-            if dense_i8(&l.o_a, I8_OSH) {
-                let pack = if fuse_oa_fp8 { "pack_t16_pre_fp8_i8" } else { "pack_t16_pre_i8" };
-                self.gemm_m1_i8(pb, &l.o_a, gi, aw.map(|a| a.o_a[gi]), pack, xin, nh * hd, DenseOut::F32 { y: yout, ldy: c.o_groups * c.o_lora }, nf)?;
-            } else if fuse_oa_fp8 {
-                let m1 = l.o_a.m1.as_ref().unwrap();
-                if let Some(wc) = aw {
-                    self.gemm_w16_m1_pack(pb, &l.o_a, m1, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, nf, "pack_t16_pre_fp8")?;
-                } else {
-                    self.gemm_m1_pack(pb, &l.o_a, m1, gi, xin, nh * hd, yout, c.o_groups * c.o_lora, nf, "pack_t16_pre_fp8")?;
-                }
-            } else if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.o_a, gi, wc.o_a[gi], xin, nh * hd, yout, c.o_groups * c.o_lora, nf)?;
-            } else {
-                // gather the group's columns: o is [n][nh*hd]; GEMM with ld = nh*hd needs a strided input -> copy via to_f16 per row block
-                self.gemm_group(pb, &l.o_a, gi * c.o_lora, c.o_lora, gsz, xin, nh * hd, yout, c.o_groups * c.o_lora, nf)?;
-            }
-        }
-        let fuse_ob_bf16 = pf_attn_fuse() && pf_t16_fuse() && l.o_b.m1.as_ref().is_some_and(|m1| m1.k % 128 == 0);
-        if dense_i8(&l.o_b, I8_QOB | I8_M1_OB) {
-            self.gemm_m1_i8(pb, &l.o_b, 0, aw.map(|a| a.o_b), "pack_t16_pre_bf16_i8", pb.r.ptr, l.o_b.cols, DenseOut::F32 { y: rowf(pb.a.ptr, d), ldy: l.o_b.rows }, nf)
-        } else if fuse_ob_bf16 {
-            let m1 = l.o_b.m1.as_ref().unwrap();
-            if let Some(wc) = aw {
-                self.gemm_w16_m1_pack(pb, &l.o_b, m1, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf, "pack_t16_pre_bf16")
-            } else {
-                self.gemm_m1_pack(pb, &l.o_b, m1, 0, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf, "pack_t16_pre_bf16")
-            }
-        } else {
-            let nr = nf * c.o_groups * c.o_lora;
-            self.g.launch(self.k["round_bf16"], ((nr as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.r.ptr), Arg::I(nr as i32)])?;
-            if let Some(wc) = aw {
-                self.gemm_w16(pb, &l.o_b, 0, wc.o_b, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf)
-            } else {
-                self.gemm8(pb, I8_OB, &l.o_b, 0, l.o_b.rows, l.o_b.cols, pb.r.ptr, l.o_b.cols, rowf(pb.a.ptr, d), l.o_b.rows, nf)
-            }
-        }
-    }
-
-    /// rows r0..r0 + rows of a dense matrix that is not EXL3, as f16 [rows][cols] at `out`
-    fn dequant_rows_f16(&self, w: &DMat, r0: usize, rows: usize, out: u64) -> Result<()> {
-        if let Some((hi, sc, d)) = w.q6.as_ref() {
-            let kk = w.cols;
-            return self.g.launch(self.k["dequant_q6p_f16"], ((kk as u32).div_ceil(256), rows as u32, 1), 256, 0, &[Arg::P(w.buf.ptr + (r0 * kk / 2) as u64), Arg::P(hi.ptr + (r0 * kk / 4) as u64), Arg::P(sc.ptr + (r0 * kk / 16) as u64), Arg::P(d.ptr + (r0 * kk / 256 * 2) as u64), Arg::P(out), Arg::I(rows as i32), Arg::I(kk as i32)]);
-        }
-        let (wp, sp, id) = w.ptrs(r0);
-        self.dequant16(id, wp, sp, out, rows, w.cols)
-    }
-
-    /// q6-plane weights: rows [r0, r0 + rows) dequantized to f16, x packed from stride ldx, y with stride ldy
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_q6(&self, pb: &PrefillBufs, w: &DMat, r0: usize, rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        self.g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-        self.dequant_rows_f16(w, r0, rows, pb.w16.ptr)?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, k, rows, ldy)
-    }
-
-    /// y[n][ldy] (cols y0..) = x[n][ldx] (cols x0..x0+k) . W[r0..r0+rows]^T  (strided operands for the grouped wo_a)
-    #[allow(clippy::too_many_arguments)]
-    fn gemm_group(&self, pb: &PrefillBufs, w: &DMat, r0: usize, rows: usize, k: usize, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Result<()> {
-        if let Some(m1) = &w.m1 {
-            anyhow::ensure!(r0 % m1.n == 0 && rows == m1.n && k == m1.k, "EXL3 dense: rows {r0}+{rows} x {k} of a {} x {} batch", m1.k, m1.n);
-            return self.gemm_m1(pb, w, m1, r0 / m1.n, x, ldx, y, ldy, n);
-        }
-        if w.q6.is_some() {
-            return self.gemm_q6(pb, w, r0, rows, k, x, ldx, y, ldy, n);
-        }
-        // pack x columns into act16 [n][k]
-        self.g.launch(self.k["pack_f16"], ((k as u32).div_ceil(256), n as u32, 1), 256, 0, &[Arg::P(x), Arg::I(ldx as i32), Arg::P(pb.act16.ptr), Arg::I(k as i32)])?;
-        self.dequant_rows_f16(w, r0, rows, pb.w16.ptr)?;
-        self.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.act16.ptr, pb.w16.ptr, y, n, k, rows, ldy)
-    }
-
-    /// Write `new_lat` latent RoPE positions into `pb.ns`: GPU `fill_linear_i32` when `LUMA_PF_IDX_CLEAN` is on,
-    /// else `htod_sync(lat_pos)`.
-    fn fill_lat_pos(&self, pb: &PrefillBufs, new_lat: usize, lat_lin: (i32, i32), lat_pos: &[i32]) -> Result<()> {
-        if pf_idx_clean() {
-            self.g.launch(self.k["fill_linear_i32"], ((new_lat as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.ns.ptr), Arg::I(lat_lin.0), Arg::I(lat_lin.1), Arg::I(new_lat as i32)])
-        } else {
-            self.g.htod_sync(pb.ns.ptr, lat_pos)
-        }
-    }
-
-    /// The index keys of this chunk's latents (the key-owning layers).
-    fn prefill_index_keys(&mut self, pb: &PrefillBufs, li: usize, new_lat: usize, lat_lin: (i32, i32), lat_pos: &[i32], aw: Option<&AttnW16>) -> Result<()> {
-        let c = &self.m.cfg;
-        let id = c.idx_dim;
-        if c.kv_sources.contains(&li) {
-            if new_lat > 0 {
-                let l = &self.layers[li];
-                // keys from the pre-RoPE latents
-                let ik = l.idx_k.as_ref().unwrap();
-                if let Some(wc) = aw {
-                    self.gemm_w16(pb, ik, 0, wc.idx_k, pb.lat.ptr, ik.cols, pb.ckv.ptr, ik.rows, new_lat)?;
-                } else {
-                    self.gemm(pb, ik, pb.lat.ptr, pb.ckv.ptr, new_lat)?;
-                }
-                self.rms_rows(pb.ckv.ptr, l.idx_k_norm.as_ref().unwrap(), pb.ckv.ptr, id, new_lat, false)?;
-                self.fill_lat_pos(pb, new_lat, lat_lin, lat_pos)?;
-                self.rope_rows(pb.ckv.ptr, 1, id, true, pb.ns.ptr, new_lat, false)?;
-                self.fake_fp4(pb.ckv.ptr, new_lat * id, 32, false)?;
-                self.idx_keys_append(li, pb.ckv.ptr, new_lat)?;
-            }
-            self.idxk_src = li;
-        }
-        Ok(())
-    }
-
-    /// `x`: the attention's input rows r0..r0 + n, the queries (`new_lat`: the latents of the whole pass, which may start earlier)
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_indexer(&mut self, pb: &PrefillBufs, li: usize, x: u64, r0: usize, n: usize, tn: usize, p0: usize, new_lat: usize, lat_lin: (i32, i32), lat_pos: &[i32], aw: Option<&AttnW16>) -> Result<()> {
-        let m = self.m;
-        let c = &m.cfg;
-        let ratio = m.layers[li].ratio;
-        let (id, nhh) = (c.idx_dim, c.idx_heads);
-        self.prefill_index_keys(pb, li, new_lat, lat_lin, lat_pos, aw)?;
-        let l = &self.layers[li];
-        let iqb = l.idx_q_b.as_ref().unwrap();
-        if let Some(wc) = aw {
-            self.gemm_w16(pb, iqb, 0, wc.idx_q_b, pb.qr.ptr, iqb.cols, pb.iq.ptr, iqb.rows, n)?;
-        } else {
-            self.gemm(pb, iqb, pb.qr.ptr, pb.iq.ptr, n)?;
-        }
-        self.rope_rows(pb.iq.ptr, nhh, id, true, pb.pos.ptr + (r0 * 4) as u64, n, false)?;
-        self.fake_fp4(pb.iq.ptr, n * nhh * id, 32, false)?;
-        self.idx_codes_q(pb.iq.ptr, n, pb.iq_codes.0.ptr, pb.iq_codes.1.ptr)?;
-        // LUMA_PF_IDX_FP4: before the candidate layer (every key scored for every query: nearly all of the indexer's time) the
-        // queries packed as FP4 over their f32 values, 64 bytes a head, then a word of scales a head
-        let fp4 = self.idx_fp4.filter(|_| li < c.cand_layer);
-        let (q4, qs) = (pb.iq.ptr, pb.iq.ptr + (n * nhh * id / 2) as u64);
-        if let Some((pack, _)) = fp4 {
-            let q = n * nhh;
-            self.g.launch(pack, ((q as u32).div_ceil(16), 1, 1), 256, 0, &[Arg::P(pb.iq_codes.0.ptr), Arg::P(pb.iq_codes.1.ptr), Arg::P(q4), Arg::P(qs), Arg::I(q as i32)])?;
-        }
-        let l = &self.layers[li];
-        let ip = l.idx_proj.as_ref().unwrap();
-        if let Some(wc) = aw {
-            self.gemm_w16(pb, ip, 0, wc.idx_proj, x, ip.cols, pb.iw.ptr, ip.rows, n)?;
-        } else {
-            self.gemm(pb, ip, x, pb.iw.ptr, n)?;
-        }
-        let wscale = (id as f32).powf(-0.5) * (nhh as f32).powf(-0.5);
-        self.g.launch(self.k["scale_bf16"], (((n * nhh) as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.iw.ptr), Arg::I((n * nhh) as i32), Arg::F(wscale)])?;
-        let nbmax = pb.nbmax;
-        let cone = (c.n_layers - 1 - c.cand_layer) * c.window; // decoder queries whose candidate masks layer 20 keeps
-        let keep0 = tn.saturating_sub(cone); // chunk row of keep_tail row 0 (tn = chunk length; this pass may end earlier)
-        let tail_start = if li == c.cand_layer { keep0 } else { usize::MAX };
-        let clean = pf_idx_clean();
-        for s0 in (0..n).step_by(pb.qrows) {
-            let rows = pb.qrows.min(n - s0);
-            let base = p0 + r0 + s0 + 1;
-            let n_max = (base + rows - 1) / ratio;
-            if n_max == 0 {
-                // nothing visible yet: no compressed rows for these queries
-                let dst = pb.compidx.ptr + ((r0 + s0) * c.idx_topk * 4) as u64;
-                if clean {
-                    self.g.memset_u32(dst, u32::MAX, rows * c.idx_topk)?;
-                } else {
-                    let neg = vec![-1i32; rows * c.idx_topk];
-                    self.g.htod_sync(dst, &neg)?;
-                }
-                continue;
-            }
-            if clean {
-                self.g.launch(self.k["fill_div_i32"], ((rows as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(pb.ns.ptr), Arg::I(base as i32), Arg::I(ratio as i32), Arg::I(rows as i32)])?;
-            } else {
-                let ns: Vec<i32> = (0..rows).map(|t| ((base + t) / ratio) as i32).collect();
-                self.g.htod_sync(pb.ns.ptr, &ns)?;
-            }
-            let (qc, qu) = (pb.iq_codes.0.ptr + (s0 * nhh * id) as u64, pb.iq_codes.1.ptr + (s0 * nhh * id / 32 * 4) as u64);
-            let iw = pb.iw.ptr + (s0 * nhh * 4) as u64;
-            let rr = crate::topk::Rows { scores: pb.score.ptr, lds: n_max, rows, ns: pb.ns.ptr, n_max };
-            let out = pb.compidx.ptr + ((r0 + s0) * c.idx_topk * 4) as u64;
-            if li == c.cand_layer {
-                let nb_cur = n_max.div_ceil(c.cand_block);
-                let fused_bmax = clean && c.cand_block == 8 && pb.topk_scratch.bytes >= crate::topk::TopK::blocks_from_bmax_scratch(n_max, c.cand_block, c.cand_blocks, rows);
-                if fused_bmax {
-                    self.idx_score_i8_bmax(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.topk_scratch.ptr, pb.ns.ptr, n_max, rows, nb_cur)?;
-                    self.topk.blocks_from_bmax(&self.g, &rr, c.cand_block, c.cand_blocks, pb.keep.ptr, nbmax, pb.topk_scratch.ptr)?;
-                } else {
-                    self.idx_score_i8(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows)?;
-                    self.topk.blocks(&self.g, &rr, c.cand_block, c.cand_blocks, pb.keep.ptr, nbmax, pb.topk_scratch.ptr)?;
-                }
-                self.topk.topk(&self.g, &rr, c.idx_topk, 0, nbmax, c.cand_block, out, c.idx_topk, pb.topk_scratch.ptr)?;
-                // keep the candidate masks of the decoder tail's queries for layers 24..36
-                if clean {
-                    let t0 = tail_start.saturating_sub(r0 + s0);
-                    if t0 < rows {
-                        self.g.dtod(pb.keep_tail.ptr + ((r0 + s0 + t0 - tail_start) * nbmax) as u64, pb.keep.ptr + (t0 * nbmax) as u64, (rows - t0) * nbmax)?;
-                    }
-                } else {
-                    for t in 0..rows {
-                        let q = r0 + s0 + t; // chunk row
-                        if q >= tail_start {
-                            self.g.dtod(pb.keep_tail.ptr + ((q - tail_start) * nbmax) as u64, pb.keep.ptr + (t * nbmax) as u64, nbmax)?;
-                        }
-                    }
-                }
-            } else if li > c.cand_layer {
-                // decoder index layers: queries are the tail rows, masks saved by layer 20
-                let mask = pb.keep_tail.ptr + ((r0 + s0 - keep0) * nbmax) as u64;
-                if clean && c.cand_block == 8 && ratio == m.layers[c.cand_layer].ratio {
-                    self.idx_score_i8_mask(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows, mask, nbmax)?;
-                } else {
-                    self.idx_score_i8(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows)?;
-                }
-                self.topk.topk(&self.g, &rr, c.idx_topk, mask, nbmax, c.cand_block, out, c.idx_topk, pb.topk_scratch.ptr)?;
-            } else {
-                if let Some((_, score)) = fp4 {
-                    const QN: usize = 16; // queries a block scores over the keys it staged
-                    let (kc, ku) = self.layers[self.idxk_src].idx_codes.as_ref().unwrap();
-                    let (q4, qs) = (q4 + (s0 * nhh * id / 2) as u64, qs + (s0 * nhh * 4) as u64);
-                    self.g.launch(
-                        score,
-                        ((n_max as u32).div_ceil(64), rows.div_ceil(QN) as u32, 1),
-                        256,
-                        0,
-                        &[Arg::P(q4), Arg::P(qs), Arg::P(kc.ptr), Arg::P(ku.ptr), Arg::P(iw), Arg::P(pb.score.ptr), Arg::P(pb.ns.ptr), Arg::I(n_max as i32), Arg::I(rows as i32), Arg::I(QN as i32)],
-                    )?;
-                } else {
-                    self.idx_score_i8(qc, qu, self.idxk_src, iw, pb.score.ptr, pb.ns.ptr, n_max, rows)?;
-                }
-                self.topk.topk(&self.g, &rr, c.idx_topk, 0, nbmax, c.cand_block, out, c.idx_topk, pb.topk_scratch.ptr)?;
-            }
-        }
-        Ok(())
+        self.dense().project(pb, &LayerW::from(&self.layers[li]), at, aw)
     }
 
     /// LUMA_PREFILL_PIN: PinStage (once): the GGUF shards opened for pread, slots sized for the largest
@@ -4148,13 +3402,14 @@ impl GpuModel<'_> {
         if route_early() && routed.is_none() {
             self.route_host_for(pb, (n + if ahead > 0 { n.min(pb.sub) } else { 0 }) * c.top_k)?;
         }
+        // GPU1's arena experts under LUMA_PF_G1_EARLY
+        let mut g1_early_streams = std::mem::take(&mut self.g1_pick);
         let t_moe = std::time::Instant::now();
         let l = &self.layers[li];
         let a = pb.a.ptr + (r0 * d * 4) as u64; // the layer's ffn output accumulates here (attention's `a` is consumed)
         let sub = pb.sub;
         let (sel_buf, wts_buf) = (pb.sel.ptr, pb.wts.ptr); // [n][k] each
-        let sd = &l.sh_down;
-        if sd.act_fp8 {
+        if l.sh_down.act_fp8 {
             // FP8 checkpoint: the down input is fake-quantized to FP8 first (bf16 h -> f32 -> fp8 -> f16)
             bail!("prefill with the FP8 checkpoint's shared expert is not wired (use a GGUF export)");
         }
@@ -4178,57 +3433,9 @@ impl GpuModel<'_> {
         // experts below while the GPU runs the shared expert. The same kernels on the same inputs (the router reads x
         // and writes sel / wts, the shared expert reads x and writes a; the scratch they share is used in stream order).
         let early = route_early();
-        let sh_msz = (inter * d * 2).div_ceil(256) * 256;
-        let sh_cached = pf_once_dq() && early && n > sub && 3 * sh_msz <= pb.w16.bytes;
-        let shared_pass = |s: &Self, s0: usize, ns: usize, cached: bool| -> Result<()> {
-            let (mut xs, as_) = (x + (s0 * d * xe) as u64, a + (s0 * d * 4) as u64);
-            if let Some(xp) = pb.xp.as_ref() {
-                let nv = ns * d;
-                s.g.launch(s.k["qwp_bf16_f32"], ((nv as u32).div_ceil(256), 1, 1), 256, 0, &[Arg::P(xs), Arg::P(xp.ptr), Arg::P(nv as u64)])?;
-                xs = xp.ptr;
-            }
-            if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) {
-                let w = |i: usize| cached.then_some(pb.w16.ptr + (i * sh_msz) as u64);
-                s.gemm_m1_i8(pb, &l.sh_gate, 0, w(0), "pack_t16_pre_i8", xs, d, DenseOut::F32 { y: pb.gg.ptr, ldy: inter }, ns)?;
-                s.gemm_m1_i8(pb, &l.sh_up, 0, w(1), "pack_t16_pre_i8", xs, d, DenseOut::F32 { y: pb.gu.ptr, ldy: inter }, ns)?;
-                s.g.launch(s.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-                return s.gemm_m1_i8(pb, sd, 0, w(2), "pack_h_t16_pre_i8", pb.h16.ptr, inter, DenseOut::F32 { y: as_, ldy: d }, ns);
-            }
-            if cached {
-                let (wg, wu, wd) = (pb.w16.ptr, pb.w16.ptr + sh_msz as u64, pb.w16.ptr + (2 * sh_msz) as u64);
-                s.gemm_w16(pb, &l.sh_gate, 0, wg, xs, d, pb.gg.ptr, inter, ns)?;
-                s.gemm_w16(pb, &l.sh_up, 0, wu, xs, d, pb.gu.ptr, inter, ns)?;
-                s.g.launch(s.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-                if let Some(m1) = &sd.m1 {
-                    let (k, nn) = (m1.k, m1.n);
-                    let base = sd.buf.ptr;
-                    let tb = crate::t16::trellis_bytes(m1.k2, k, nn) as u64;
-                    let wgrid = |cols: usize| (((cols / 128 * ns) as u32).div_ceil(4), 1, 1);
-                    s.g.launch(s.k["t16_pre"], wgrid(k), 128, 0, &[Arg::P(pb.h16.ptr), Arg::P(pb.h16.ptr), Arg::P(base + tb), Arg::I(k as i32), Arg::I(ns as i32)])?;
-                    s.gemm_pf_t16_post(pb, ds_pf_fp16_acc() >= 2, pb.h16.ptr, wd, as_, d, base + tb + 2 * k as u64, ns, k, nn, pf_t16_fuse())?;
-                } else {
-                    s.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.h16.ptr, wd, as_, ns, inter, d, d)?;
-                }
-                return Ok(());
-            }
-            s.gemm(pb, &l.sh_gate, xs, pb.gg.ptr, ns)?;
-            s.gemm(pb, &l.sh_up, xs, pb.gu.ptr, ns)?;
-            s.g.launch(s.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(0), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-            // h16 is already f16: dequant (w16 was reused by the gate / up GEMMs) + GEMM directly
-            if let Some(m1) = &sd.m1 {
-                s.gemm_m1_f16(pb, sd, m1, 0, pb.h16.ptr, as_, d, ns)?;
-            } else {
-                if let Some((hi, sc, dd)) = sd.q6.as_ref() {
-                    let kk = sd.cols;
-                    s.g.launch(s.k["dequant_q6p_f16"], ((kk as u32).div_ceil(256), sd.rows as u32, 1), 256, 0, &[Arg::P(sd.buf.ptr), Arg::P(hi.ptr), Arg::P(sc.ptr), Arg::P(dd.ptr), Arg::P(pb.w16.ptr), Arg::I(sd.rows as i32), Arg::I(kk as i32)])?;
-                } else {
-                    let (sdw, sds, sdid) = sd.ptrs(0);
-                    s.dequant16(sdid, sdw, sds, pb.w16.ptr, sd.rows, sd.cols)?;
-                }
-                s.gemm_pf_f16(pb, ds_pf_fp16_acc() >= 2, pb.tmp.ptr, pb.h16.ptr, pb.w16.ptr, as_, ns, inter, d, d)?;
-            }
-            Ok(())
-        };
+        let (dn, lw) = (self.dense(), LayerW::from(l));
+        let sh_cached = pf_once_dq() && early && n > sub && dn.shared_fits(pb);
+        let shared = |s0: usize, ns: usize, cached: bool| dn.shared(pb, &lw, x + (s0 * d * xe) as u64, a + (s0 * d * 4) as u64, ns, cached);
         let k = n * c.top_k;
         let g1_rows = if self.g1p.is_some() { self.g1_batch(n) } else { 0 };
         // the buffers stay the model's (an error below cannot free them under a copy)
@@ -4242,11 +3449,11 @@ impl GpuModel<'_> {
                 self.route_rows(pb, li, r0, s0, ns)?;
             }
             if !early {
-                shared_pass(self, s0, ns, false)?;
+                shared(s0, ns, false)?;
             }
         }
-        // GPU1's arena experts under LUMA_PF_G1_EARLY, and the batches it has been given
-        let (mut g1_early_streams, mut g1_done): (Vec<usize>, usize) = (std::mem::take(&mut self.g1_pick), 0);
+        // the batches GPU1 has been given under LUMA_PF_G1_EARLY
+        let mut g1_done = 0;
         // the hybrid's full x copy on the host: once the routing is downloaded (the main stream waits for it), or with
         // LUMA_ROUTE_EARLY before the CPU's experts start (the host waits for it below: the routing's copy and the shared
         // expert do not)
@@ -4264,13 +3471,10 @@ impl GpuModel<'_> {
                     self.route_ahead(pb, li, r0, n, ahead)?;
                 }
                 if sh_cached {
-                    let bit = if dense_i8(&l.sh_gate, I8_OSH) && dense_i8(&l.sh_up, I8_OSH) && dense_i8(sd, I8_OSH) { I8_OSH } else { 0 };
-                    self.dequant_dmat(&l.sh_gate, 0, pb.w16.ptr, bit)?;
-                    self.dequant_dmat(&l.sh_up, 0, pb.w16.ptr + sh_msz as u64, bit)?;
-                    self.dequant_dmat(sd, 0, pb.w16.ptr + (2 * sh_msz) as u64, bit)?;
+                    dn.shared_w16(pb, &lw)?;
                 }
                 for s0 in (0..n).step_by(sub) {
-                    shared_pass(self, s0, sub.min(n - s0), sh_cached)?;
+                    shared(s0, sub.min(n - s0), sh_cached)?;
                 }
                 // the routed experts after the hybrid's full x copy, as before (it reads the rows later layers overwrite)
                 if hx {
@@ -4947,7 +4151,7 @@ impl GpuModel<'_> {
             }
             let dq = |ty: i32, src: u64, out: u64, nout: usize, kin: usize| -> Result<()> {
                 if !is_t16(ty) {
-                    return self.dequant16(ty, src, 0, out, nout, kin);
+                    return self.dense().dequant16(ty, src, 0, out, nout, kin);
                 }
                 self.g.launch(self.k[t16_dequant_kernel(ty)?], ((kin as u32).div_ceil(512), (nout / 16) as u32, 1), 512, 0, &[Arg::I(t16_k2(ty)? as i32), Arg::P(src), Arg::P(out), Arg::I(nout as i32), Arg::I(kin as i32), Arg::I((ty >= 2000) as i32)])
             };
@@ -4994,21 +4198,21 @@ impl GpuModel<'_> {
                         if f16_direct {
                             self.g.gemm_f16h_c16_bg(gs, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                         } else {
-                            self.gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                         }
                         self.g.record_bg(pb.ev_gu, gs)?;
                         if f16_direct {
                             self.g.gemm_f16h_c16(tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         } else {
-                            self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         }
                         self.g.wait(pb.ev_gu, false)?;
                     } else if f16_direct {
                         self.g.gemm_f16h_c16(tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         self.g.gemm_f16h_c16(tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                     } else {
-                        self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
-                        self.gemm_pf_f16(pb, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                        self.dense().gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                        self.dense().gemm_pf_f16(pb, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                     }
                 } else {
                     self.g.launch(self.k[pb.xk("gather_f16", "gather_f16_xb")], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
@@ -5022,26 +4226,26 @@ impl GpuModel<'_> {
                         let tx16u = tx16 + (sub * d * 2) as u64;
                         if t16g {
                             self.g.launch_bg(gs, self.k["t16_pre"], wgrid(d, ns), 128, 0, &[Arg::P(pb.gx16.ptr), Arg::P(tx16u), Arg::P(up + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
-                            self.gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16_bg(gs, f16_e, tmp_u, tx16u, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                         } else {
-                            self.gemm_pf_f16_bg(gs, f16_e, tmp_u, pb.gx16.ptr, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16_bg(gs, f16_e, tmp_u, pb.gx16.ptr, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                         }
                         self.g.record_bg(pb.ev_gu, gs)?;
                         if t16g {
                             self.g.launch(self.k["t16_pre"], wgrid(d, ns), 128, 0, &[Arg::P(pb.gx16.ptr), Arg::P(tx16), Arg::P(gp + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
-                            self.gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16(pb, f16_e, tmp_g, tx16, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         } else {
-                            self.gemm_pf_f16(pb, f16_e, tmp_g, pb.gx16.ptr, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16(pb, f16_e, tmp_g, pb.gx16.ptr, wg16, pb.gg.ptr, ns, d, inter, inter)?;
                         }
                         self.g.wait(pb.ev_gu, false)?;
                     } else {
                         for (wp, w16, y, sc) in [(gp, wg16, pb.gg.ptr, tmp_g), (up, wu16, pb.gu.ptr, tmp_u)] {
                             if !t16g {
-                                self.gemm_pf_f16(pb, f16_e, sc, pb.gx16.ptr, w16, y, ns, d, inter, inter)?;
+                                self.dense().gemm_pf_f16(pb, f16_e, sc, pb.gx16.ptr, w16, y, ns, d, inter, inter)?;
                                 continue;
                             }
                             self.g.launch(self.k["t16_pre"], wgrid(d, ns), 128, 0, &[Arg::P(pb.gx16.ptr), Arg::P(tx16), Arg::P(wp + tbg), Arg::I(d as i32), Arg::I(ns as i32)])?;
-                            self.gemm_pf_f16(pb, f16_e, sc, tx16, w16, y, ns, d, inter, inter)?;
+                            self.dense().gemm_pf_f16(pb, f16_e, sc, tx16, w16, y, ns, d, inter, inter)?;
                         }
                     }
                 }
@@ -5067,7 +4271,7 @@ impl GpuModel<'_> {
                     self.g.gemm_f16h_c16(pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
                     self.g.launch(self.k["t16_post_scatter_add_f16"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32), Arg::I(ns as i32)])?;
                 } else {
-                    self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
+                    self.dense().gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
                     if pf_moe_fuse && t16d {
                         self.g.launch(self.k["t16_post_scatter_add"], wgrid(d, ns), 128, 0, &[Arg::P(pb.go.ptr), Arg::P(dp + tbd + 2 * inter as u64), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32), Arg::I(ns as i32)])?;
                 } else {
@@ -5178,9 +4382,9 @@ impl GpuModel<'_> {
                 continue;
             }
             for (wp, w16) in [(gp, wg16), (up, wu16)] {
-                self.dequant16(gt, wp, 0, w16, inter, d)?;
+                self.dense().dequant16(gt, wp, 0, w16, inter, d)?;
             }
-            self.dequant16(dt, dp, 0, wd16, d, inter)?;
+            self.dense().dequant16(dt, dp, 0, wd16, d, inter)?;
             // the staging buffer is free once the weights are dequantized
             if let Some(b) = staged {
                 self.g.record(pb.ev_free[b], false)?;
@@ -5191,10 +4395,10 @@ impl GpuModel<'_> {
                 let rows_p = pb.rows.ptr + ((off + s0) * 4) as u64;
                 let w_p = pb.wrow.ptr + ((off + s0) * 4) as u64;
                 self.g.launch(self.k[pb.xk("gather_f16", "gather_f16_xb")], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(x), Arg::P(rows_p), Arg::P(pb.gx16.ptr), Arg::I(d as i32)])?;
-                self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wg16, pb.gg.ptr, ns, d, inter, inter)?;
-                self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wu16, pb.gu.ptr, ns, d, inter, inter)?;
+                self.dense().gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wg16, pb.gg.ptr, ns, d, inter, inter)?;
+                self.dense().gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.gx16.ptr, wu16, pb.gu.ptr, ns, d, inter, inter)?;
                 self.g.launch(self.k["swiglu_rows_f16"], ((inter as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.gg.ptr), Arg::P(pb.gu.ptr), Arg::P(w_p), Arg::P(pb.h16.ptr), Arg::I(inter as i32), Arg::F(c.swiglu_limit)])?;
-                self.gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
+                self.dense().gemm_pf_f16(pb, f16_e, pb.tmp.ptr, pb.h16.ptr, wd16, pb.go.ptr, ns, inter, d, d)?;
                 self.g.launch(self.k["scatter_add"], ((d as u32).div_ceil(256), ns as u32, 1), 256, 0, &[Arg::P(pb.go.ptr), Arg::P(rows_p), Arg::P(a), Arg::I(d as i32)])?;
             }
         }

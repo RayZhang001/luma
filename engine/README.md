@@ -36,6 +36,8 @@ Paths relative to `src/`.
 | `kernels/` | `luma.cu` (dense path, attention, compressor, indexer, router, prefill helpers), `moe.cuh`, `expert_fast.cuh` (repacked VRAM experts, int8 mma, T tokens), `t16.cuh` (T16 and EXL3), `topk.cuh`, `iq4.cuh`, `iq_tables.cuh`; the draft model's `dspark.cuh`, with its products in `sm120a.cu` (FP4 tensor cores) and `dspark_int4.cuh` (other GPUs); the Qwen kernels `qwen.cuh` (decode), `qwen_attn.cuh` (full attention, QSA indexer), `qwen_gdn.cuh` (gated delta net), `qwen_prefill.cuh`, `qwen_moe_i8.cuh` (prefill experts, int8 tensor cores), `qwen_m1g.cuh` (prefill EXL3 experts), `qwen_mtp.cuh`, `qwen_dflash2.cuh`, `qwen_spec.cuh` (token picks) |
 | `gpumodel.rs` | DeepSeek GPU decode: dense half on GPU0, experts on GPU0 / GPU1 / CPU, sync-free per-layer handoff |
 | `gpumodel/prefill.rs` | DeepSeek prefill: encoder for every token, decoder dependency cone, grouped expert GEMMs, hybrid CPU share |
+| `gpumodel/prefill/dense.rs` | prefill's attention, compressor, indexer, router and shared expert, on any one GPU |
+| `gpumodel/prefill/cards.rs`, `cards_moe.rs` | `LUMA_PF_ROWS`: a chunk's rows over several GPUs, and their experts |
 | `gpumodel/dspark.rs` | DSpark on the GPU: guesses for several-token passes |
 | `gpumodel/rows.rs` | What a decode pass runs on one GPU: kernels, row buffers, the dense half over up to four tokens |
 | `gpumodel/shard.rs`, `kernels/shard.cuh` | `LUMA_SPLIT`: the dense half of decode over several GPUs |

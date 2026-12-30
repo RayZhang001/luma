@@ -778,7 +778,7 @@ impl GpuModel<'_> {
     }
 
     /// Cards 1..'s caches as GPU0's again (`Shards::stale`)
-    fn split_sync(&mut self) -> Result<()> {
+    pub(super) fn split_sync(&mut self) -> Result<()> {
         let c = &self.m.cfg;
         let (from, pos, hd) = (self.split.as_ref().unwrap().rows, self.pos, c.head_dim);
         // GPU0's address, the cards' (`KvPtrs`), bytes

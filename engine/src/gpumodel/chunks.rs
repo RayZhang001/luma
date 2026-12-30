@@ -84,8 +84,13 @@ impl GpuModel<'_> {
     }
 
     /// the positions the indexer's buffers of a chunk that ends at `pos` hold
-    fn score_ctx(&self, pos: usize) -> usize {
+    pub(super) fn score_ctx(&self, pos: usize) -> usize {
         pos.next_multiple_of(1 << 16).min(self.max_ctx).max(1 << 16)
+    }
+
+    /// Buffers for chunks of `rows` rows ending below position `ctx`; under LUMA_PF_ROWS GPU0 has its share of them
+    fn sized_pb(&self, rows: usize, ctx: usize, narrow: bool) -> Result<PrefillBufs> {
+        if narrow && self.rows_ok(rows) { self.rows_pb(0, rows, ctx) } else { PrefillBufs::new(&self.g, self.m, rows, ctx, narrow) }
     }
 
     /// the most rows (of `ladder`) a chunk that ends at position `pos` may have; `--chunk` always fits
@@ -96,12 +101,12 @@ impl GpuModel<'_> {
             let need = match self.chunk_bytes.get(&(t, ctx, narrow)) {
                 Some(&b) => b,
                 None => {
-                    let b = PrefillBufs::extent(&self.g, self.m, t, ctx, narrow)?;
+                    let b = prefill::extent(&self.g, || self.sized_pb(t, ctx, narrow))?;
                     self.chunk_bytes.insert((t, ctx, narrow), b);
                     b
                 }
             };
-            if need <= slab {
+            if need <= slab && self.rows_fit(t, ctx)? {
                 return Ok(t);
             }
         }
@@ -132,7 +137,7 @@ impl GpuModel<'_> {
     pub(super) fn size_pb(&mut self, pb: PrefillBufs, n: usize) -> Result<PrefillBufs> {
         self.chunk_plan = Plan::default();
         // (what fits only shrinks with the position)
-        if !self.chunks_vary() || n <= pb.tmax || self.chunk_cap(self.pos + n.min(pb.tmax + 8192))? <= pb.tmax {
+        if !self.chunks_vary() || !(self.rows_ok(n) && self.chunk_narrow()) && (n <= pb.tmax || self.chunk_cap(self.pos + n.min(pb.tmax + 8192))? <= pb.tmax) {
             self.ensure_kv(self.pos + n)?;
             return Ok(pb);
         }
@@ -159,7 +164,7 @@ impl GpuModel<'_> {
         let (slab_ptr, slab_bytes) = self.pb_slab.as_ref().map(|s| (s.ptr, s.bytes)).expect("chunks_vary");
         let (ctx, narrow) = (self.score_ctx(pos), self.chunk_narrow());
         let pb = self.g.with_carve(slab_ptr, slab_bytes, || {
-            let mut p = PrefillBufs::new(&self.g, self.m, rows, ctx, narrow)?;
+            let mut p = self.sized_pb(rows, ctx, narrow)?;
             p.slab_end = self.g.alloc(1).map(|b| b.ptr).unwrap_or(slab_ptr + slab_bytes as u64);
             Ok(p)
         })?;
@@ -176,7 +181,7 @@ impl GpuModel<'_> {
             return Ok(());
         }
         let end = self.pb_slab.as_ref().map_or(0, |b| b.ptr) + self.slab_at(base + e) as u64;
-        if pb.tmax < e - s0 || pb.score_ctx < self.score_ctx(base + e) || pb.slab_end >= end {
+        if pb.chunk < e - s0 || pb.score_ctx < self.score_ctx(base + e) || pb.slab_end >= end {
             let i = self.chunk_plan.ends.iter().position(|&x| x == e).unwrap_or(0);
             *pb = self.carve(i)?;
         }

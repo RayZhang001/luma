@@ -298,17 +298,18 @@ impl Trader {
     }
 
     /// At a re-pick of the tails: stage 2's trades by GPU, their leaving experts the CPU's from now on; `ready`: both tails can
-    /// take them. None were chosen: they are now, for the next one.
-    pub(super) fn begin(&mut self, stores: [Option<&GpuExperts>; 2], ready: bool) -> Result<[Vec<(Trade, crate::experts::RawExpert<'static>)>; 2]> {
+    /// take them; `lent`: experts of RAM that other tails keep, no trade's. None were chosen: they are now, for the next one.
+    pub(super) fn begin(&mut self, stores: [Option<&GpuExperts>; 2], ready: bool, lent: &[Id]) -> Result<[Vec<(Trade, crate::experts::RawExpert<'static>)>; 2]> {
         let mut out = [vec![], vec![]];
         match std::mem::replace(&mut self.stage, Stage::Idle) {
             Stage::Idle => self.choose(stores),
-            Stage::Reading(pairs) if ready => {
+            Stage::Reading(mut pairs) if ready => {
                 if let Err(e) = self.helper.wait() {
                     eprintln!("warning: {e}: no more trades");
                     self.stage = Stage::Off;
                     return Ok(out);
                 }
+                pairs.retain(|p| !lent.contains(&p.inn));
                 for p in &pairs {
                     self.arena.set(p.out.0, p.out.1, Some(p.spare));
                     self.on_cpu.set(p.out.0, p.out.1, true);

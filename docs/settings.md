@@ -664,3 +664,40 @@ engine falls back within the allowed set (given in parentheses). Set the variabl
 | `LUMA_SAMPLE_CPUS` | `16-23` (the first 8 allowed) | The server sampler's helper threads |
 | `LUMA_ENGRAM_CPUS` | `16-31` (all allowed) | Prefill's Engram gather threads (with `LUMA_PF_ENGRAM_SMT`) |
 | `LUMA_ALL_CPUS` | `0-31` (all allowed) | Every CPU the engine may use |
+
+#### Hybrid P+E CPUs
+
+The defaults above assume a 16-core / 32-thread CPU where `0-15` are physical cores and `16-31` are their SMT
+siblings. On an Intel hybrid CPU (P-cores and E-cores, with or without hyperthreading), check `lscpu -e` (physical
+`CORE` IDs and `MAXMHZ`) and override the placement:
+
+- **Keep every physical P-core in `LUMA_POOL_CPUS`.** On CPU EXL3 math a P-core is roughly 2-2.5x faster than an
+  E-core, so pinning `LUMA_MAIN_CPU` or `LUMA_WORKER_CPU` to a P-core leaves compute on the table. On 12th-14th gen
+  CPUs with hyperthreading on the P-cores, Linux numbers each P-core's two siblings consecutively (for example `0,1`,
+  `2,3`, ...): put only one logical CPU per physical P-core in the pool, plus the E-cores outside the reserved cluster
+  below.
+- **Keep spinners and helpers strictly disjoint on the last E-core cluster.** `LUMA_POOL_CPUS`, `LUMA_MAIN_CPU` and
+  `LUMA_WORKER_CPU` all spin; on CPUs with fewer than 32 logical CPUs the fallback helper defaults (`LUMA_AUX_CPUS`,
+  `LUMA_PREFILL_PIN_CPUS`, `LUMA_SAMPLE_CPUS`, `LUMA_ENGRAM_CPUS`) overlap those cores and stall prefill and decode,
+  and on 32-thread hybrid CPUs `14` and `15` share one physical P-core. Reserve one 4-core E-cluster for coordination
+  and helpers: two dedicated E-cores for `LUMA_MAIN_CPU` and `LUMA_WORKER_CPU`, and the remaining E-cores of that
+  cluster for every helper list.
+- **Keep fine-grained work splitting enabled.** Leaving `LUMA_T16_TAIL` at its default (`2,1`) and `LUMA_T16_DNSPLIT`
+  on (default above 16 pool threads) lets the faster P-cores absorb straggler work from the E-cores.
+
+Example for a 24-core / 24-thread CPU without hyperthreading (P-cores `0-7`, E-cores `8-23`; pool on `8P + 12E`,
+coordination and helpers on E-cluster `20-23`):
+
+```bash
+export LUMA_POOL_CPUS=0-19
+export LUMA_MAIN_CPU=20
+export LUMA_WORKER_CPU=21
+export LUMA_AUX_CPUS=22,23
+export LUMA_COLD_CPUS=22,23
+export LUMA_PREFILL_PIN_CPUS=22,23
+export LUMA_SAMPLE_CPUS=22,23
+export LUMA_ENGRAM_CPUS=22,23
+```
+
+On a hyperthreaded 8P/16T + 16E CPU (P-core pairs `0,1` to `14,15`, E-cores `16-31`), the same layout uses
+`LUMA_POOL_CPUS=0,2,4,6,8,10,12,14,16-27`, `LUMA_MAIN_CPU=28`, `LUMA_WORKER_CPU=29`, and the helper lists on `30,31`.

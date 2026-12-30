@@ -337,7 +337,7 @@ mod vy {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn hmax_ps(mx: __m256) -> f32 {
         let hi = _mm256_extractf128_ps(mx, 1);
@@ -348,7 +348,7 @@ mod vy {
         _mm_cvtss_f32(m1)
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn hsum_epi32(s: __m256i) -> i32 {
         let hi = _mm256_extracti128_si256(s, 1);

@@ -432,7 +432,7 @@ mod ymmv {
 
     /// Loads both big-endian dword vectors `(d0, d1)` for quad `G` using 8 unaligned `u64` loads,
     /// zero branches, and zero stack-array store-to-load stalls.
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load_d_pair<const K2: usize, const G: usize>(t: *const u8) -> (__m256i, __m256i) {
         unsafe {
@@ -484,7 +484,7 @@ mod ymmv {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
         unsafe {
@@ -515,7 +515,7 @@ mod ymmv {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn shr_const(d: __m256i, sh: i32) -> __m256i {
         match sh {
@@ -538,7 +538,7 @@ mod ymmv {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn step_unpacked_pair<const N: usize, const K2: usize, const G: usize>(
@@ -574,7 +574,7 @@ mod ymmv {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn step_packed_half<const N: usize, const K2: usize, const G: usize, const H: usize>(

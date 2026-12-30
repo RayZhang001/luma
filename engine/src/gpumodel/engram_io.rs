@@ -27,12 +27,156 @@
 //! then the device); a direct read is issued from the submitting thread, all of them in flight at once. The bytes are
 //! the same. No page cache is involved, so there is nothing to speculate into: `speculate` does nothing.
 
+//!
+//! Where the process may not use io_uring (a container's seccomp filter), the same reads are preads (`Ring::Threads`): what is
+//! in the page cache is copied by the submitting thread, the rest is read by helper threads.
+
 use crate::model::{EngramTables, Model};
 use anyhow::{Context, Result, bail};
 use io_uring::{IoUring, opcode, types};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
+
+/// io_uring is there to use (read once)
+pub(super) fn uring_ok() -> bool {
+    static OK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match IoUring::new(2) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("warning: no io_uring ({e}): Engram rows are read by helper threads, a little slower");
+            false
+        }
+    });
+    *OK
+}
+
+/// a read queued on a `Ring`: `len` bytes at `off` of `fd` to `dst`
+struct Read {
+    fd: RawFd,
+    dst: *mut u8,
+    len: usize,
+    off: u64,
+    ud: u64,
+}
+
+// SAFETY: `dst` stays allocated and is left alone until the read is reaped, as io_uring needs it too
+unsafe impl Send for Read {}
+
+impl Read {
+    /// the bytes read, or a negative errno; `now`: only what needs no waiting (RWF_NOWAIT)
+    fn run(&self, now: bool) -> i32 {
+        let iov = libc::iovec { iov_base: self.dst.cast(), iov_len: self.len };
+        let n = unsafe { libc::preadv2(self.fd, &iov, 1, self.off as libc::off_t, if now { libc::RWF_NOWAIT } else { 0 }) };
+        if n < 0 { -std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) } else { n as i32 }
+    }
+}
+
+type Done = std::sync::mpsc::Sender<(u64, i32)>;
+
+/// the helper threads of every `Ring::Threads`
+fn helpers() -> &'static std::sync::mpsc::Sender<(Read, Done)> {
+    static TX: std::sync::LazyLock<std::sync::mpsc::Sender<(Read, Done)>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(Read, Done)>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..48 {
+            let rx = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("engram-rd{i}"))
+                .spawn(move || {
+                    crate::cpu::pool::pin_to_set(crate::cpu::pool::aux_cpus());
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((r, done)) = job else { return };
+                        let _ = done.send((r.ud, r.run(false)));
+                    }
+                })
+                .expect("spawn an Engram read helper");
+        }
+        tx
+    });
+    &TX
+}
+
+/// Reads in flight and their completions (user data, result): io_uring, or preads
+enum Ring {
+    Uring(IoUring),
+    Threads { queued: Vec<Read>, tx: Done, rx: std::sync::mpsc::Receiver<(u64, i32)> },
+}
+
+impl Ring {
+    fn new(entries: usize) -> Result<Ring> {
+        if !uring_ok() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            return Ok(Ring::Threads { queued: vec![], tx, rx });
+        }
+        let ring = IoUring::new(entries.next_power_of_two() as u32).context("io_uring setup")?;
+        // reads of uncached pages complete on io_uring's io-wq worker threads, by default free to run on every CPU,
+        // i.e. to preempt the pinned CPU-expert workers: kept on the aux CPUs with this thread
+        let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for &c in crate::cpu::pool::aux_cpus() {
+            unsafe { libc::CPU_SET(c, &mut cpus) };
+        }
+        ring.submitter().register_iowq_aff(&cpus).context("io_uring io-wq affinity")?;
+        Ok(Ring::Uring(ring))
+    }
+
+    /// # Safety
+    /// `r.dst` must hold `r.len` bytes that nothing else touches until the read is reaped
+    unsafe fn push(&mut self, r: Read) {
+        match self {
+            Ring::Uring(ring) => {
+                let e = opcode::Read::new(types::Fd(r.fd), r.dst, r.len as u32).offset(r.off).build().user_data(r.ud);
+                // the ring holds a request's reads and one speculative set, and each request reaps all of its own
+                unsafe { ring.submission().push(&e) }.expect("io_uring queue sized for a request and a speculative set");
+            }
+            Ring::Threads { queued, .. } => queued.push(r),
+        }
+    }
+
+    fn submit(&mut self) -> std::io::Result<()> {
+        match self {
+            Ring::Uring(ring) => ring.submit().map(|_| ()),
+            Ring::Threads { queued, tx, .. } => {
+                for r in queued.drain(..) {
+                    let n = r.run(true);
+                    if n == r.len as i32 {
+                        let _ = tx.send((r.ud, n));
+                    } else {
+                        let _ = helpers().send((r, tx.clone()));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// submit what is queued, wait for a completion at least, and take those that are in
+    fn reap(&mut self) -> std::io::Result<Vec<(u64, i32)>> {
+        self.submit_wait()?;
+        Ok(self.ready())
+    }
+
+    fn submit_wait(&mut self) -> std::io::Result<()> {
+        match self {
+            Ring::Uring(ring) => ring.submit_and_wait(1).map(|_| ()),
+            Ring::Threads { .. } => {
+                self.submit()?;
+                let Ring::Threads { tx, rx, .. } = self else { unreachable!() };
+                // (put back for `ready`)
+                let c = rx.recv().map_err(std::io::Error::other)?;
+                tx.send(c).map_err(std::io::Error::other)
+            }
+        }
+    }
+
+    /// the completions that are in
+    fn ready(&mut self) -> Vec<(u64, i32)> {
+        match self {
+            Ring::Uring(ring) => ring.completion().map(|c| (c.user_data(), c.result())).collect(),
+            Ring::Threads { rx, .. } => rx.try_iter().collect(),
+        }
+    }
+}
 
 struct Shared {
     /// the next request: its sequence number and the history's last engram_ngram ids
@@ -89,14 +233,7 @@ impl EngramReader {
         let (hd, per, nl) = (c.engram_dim, (c.engram_ngram - 1) * c.engram_heads, c.engram_layers.len());
         anyhow::ensure!(nl * per * hd <= out_len, "engram staging holds {out_len} values, {} needed", nl * per * hd);
         // room for a request's reads and a speculative read set still in flight
-        let ring = IoUring::new((2 * tabs.parts[0].len() * nl * per).next_power_of_two() as u32).context("io_uring setup")?;
-        // reads of uncached pages complete on io_uring's io-wq worker threads, by default free to run on every CPU,
-        // i.e. to preempt the pinned CPU-expert workers: kept on the aux CPUs with this thread
-        let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        for &c in crate::cpu::pool::aux_cpus() {
-            unsafe { libc::CPU_SET(c, &mut cpus) };
-        }
-        ring.submitter().register_iowq_aff(&cpus).context("io_uring io-wq affinity")?;
+        let ring = Ring::new(2 * tabs.parts[0].len() * nl * per)?;
         let sh = Arc::new(Shared { req: Mutex::new(None), spec: Mutex::new(None), done: (0..nl).map(|_| AtomicU64::new(0)).collect(), err: Mutex::new(None), stop: AtomicBool::new(false) });
         let direct = std::env::var("LUMA_ENGRAM_DIRECT").is_ok_and(|v| v == "1");
         let split = !std::env::var("LUMA_ENGRAM_SPLIT").is_ok_and(|v| v == "0");
@@ -135,11 +272,9 @@ impl EngramReader {
                 let (spec, req) = loop {
                     if shr.stop.load(Acquire) {
                         // speculative reads still in flight write into spec_raw: reap them first (or leave it allocated)
-                        while sp.left > 0 && ring.submit_and_wait(1).is_ok() {
-                            for c in ring.completion() {
-                                if c.user_data() & SPEC != 0 {
-                                    sp.reaped(tabs, &c);
-                                }
+                        while sp.left > 0 && let Ok(done) = ring.reap() {
+                            for c in done.into_iter().filter(|c| c.0 & SPEC != 0) {
+                                sp.reaped(tabs, c);
                             }
                         }
                         if sp.left > 0 {
@@ -161,10 +296,8 @@ impl EngramReader {
                 };
                 if let (Some(tail), None) = (spec, &broken) {
                     // a previous set still in flight keeps spec_raw (and its tail): this one is skipped
-                    for c in ring.completion() {
-                        if c.user_data() & SPEC != 0 {
-                            sp.reaped(tabs, &c);
-                        }
+                    for c in ring.ready().into_iter().filter(|c| c.0 & SPEC != 0) {
+                        sp.reaped(tabs, c);
                     }
                     // (a row out of range queues nothing; the request reports it)
                     if sp.left == 0 {
@@ -252,10 +385,10 @@ struct Spec {
 
 impl Spec {
     /// a speculative read's completion
-    fn reaped(&mut self, tabs: &EngramTables, cqe: &io_uring::cqueue::Entry) {
-        let pi = ((cqe.user_data() & !SPEC) % tabs.parts[0].len() as u64) as usize;
+    fn reaped(&mut self, tabs: &EngramTables, (ud, n): (u64, i32)) {
+        let pi = ((ud & !SPEC) % tabs.parts[0].len() as u64) as usize;
         self.left -= 1;
-        self.bad |= cqe.result() < tabs.parts[0][pi].bytes as i32;
+        self.bad |= n < tabs.parts[0][pi].bytes as i32;
     }
 }
 
@@ -278,12 +411,11 @@ fn rows(m: &Model, tabs: &EngramTables, nl: usize, hist: &[i64]) -> Result<Vec<V
 /// into `raw` here instead of read. With `dio`, layer 0's parts are read by O_DIRECT into its bounce buffer (two blocks per
 /// read, slot `parts * row + part`), for `gather` to copy into `raw`.
 #[allow(clippy::too_many_arguments)]
-fn queue(m: &Model, tabs: &EngramTables, ids: &[Vec<u64>], layers: std::ops::Range<usize>, ring: &mut IoUring, raw: &mut [u8], tag: u64, dio: Option<&Direct>) -> usize {
+fn queue(m: &Model, tabs: &EngramTables, ids: &[Vec<u64>], layers: std::ops::Range<usize>, ring: &mut Ring, raw: &mut [u8], tag: u64, dio: Option<&Direct>) -> usize {
     let c = &m.cfg;
     let per = (c.engram_ngram - 1) * c.engram_heads;
     let (rb, np) = (tabs.row_bytes(), tabs.parts[0].len());
     let mut n = 0;
-    let mut sq = ring.submission();
     for e in layers {
         for (k, &row) in ids[e].iter().enumerate() {
             let i = (e * per + k) as u64;
@@ -303,12 +435,12 @@ fn queue(m: &Model, tabs: &EngramTables, ids: &[Vec<u64>], layers: std::ops::Ran
                         // SAFETY: slot np * k + pi of 2 * AL bytes lies in the buffer (per * np slots); len <= 2 * AL
                         // as a part is at most AL bytes
                         let dst = unsafe { d.buf.add((np * k + pi) * 2 * AL) };
-                        opcode::Read::new(types::Fd(fd), dst, len as u32).offset(start).build().user_data(ud)
+                        Read { fd, dst, len, off: start, ud }
                     }
-                    None => opcode::Read::new(types::Fd(tabs.files[p.file].as_raw_fd()), raw[at..].as_mut_ptr(), p.bytes as u32).offset(off).build().user_data(ud),
+                    None => Read { fd: tabs.files[p.file].as_raw_fd(), dst: raw[at..].as_mut_ptr(), len: p.bytes, off, ud },
                 };
-                // the ring holds a request's reads and one speculative set, and each request reaps all of its own
-                unsafe { sq.push(&read) }.expect("io_uring queue sized for a request and a speculative set");
+                // SAFETY: a row's place in `raw` (or its slot of the bounce buffer) is this read's alone until it is reaped
+                unsafe { ring.push(read) };
                 n += 1;
                 at += p.bytes;
             }
@@ -325,13 +457,12 @@ fn decode(tabs: &EngramTables, per: usize, hd: usize, e: usize, src: &[u8], out:
 }
 
 /// a failed submission: the ring's state is unknown from here
-fn submit_wait(ring: &mut IoUring, broken: &mut Option<String>) -> Result<()> {
-    if let Err(e) = ring.submit_and_wait(1) {
+fn submit_wait(ring: &mut Ring, broken: &mut Option<String>) -> Result<Vec<(u64, i32)>> {
+    ring.reap().map_err(|e| {
         let e = format!("io_uring submit: {e}");
         *broken = Some(e.clone());
-        bail!(e);
-    }
-    Ok(())
+        anyhow::anyhow!(e)
+    })
 }
 
 /// One request, each layer dequantized and published (`publish(layer)`) once all of its reads are in. Every layer's rows
@@ -343,7 +474,7 @@ fn submit_wait(ring: &mut IoUring, broken: &mut Option<String>) -> Result<()> {
 /// reads are then not queued); a failed submission leaves the ring's state unknown and sets `broken`, which fails every
 /// later request.
 #[allow(clippy::too_many_arguments)]
-fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut IoUring, raw: &mut [u8], out: &mut [f32], broken: &mut Option<String>, sp: &mut Spec, spec_raw: &[u8], (split, specuse): (bool, bool), dio: Option<&Direct>, publish: impl Fn(usize)) -> Result<()> {
+fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut Ring, raw: &mut [u8], out: &mut [f32], broken: &mut Option<String>, sp: &mut Spec, spec_raw: &[u8], (split, specuse): (bool, bool), dio: Option<&Direct>, publish: impl Fn(usize)) -> Result<()> {
     let c = &m.cfg;
     let (hd, per, nl) = (c.engram_dim, (c.engram_ngram - 1) * c.engram_heads, c.engram_layers.len());
     let (rb, np) = (tabs.row_bytes(), tabs.parts[0].len());
@@ -353,12 +484,9 @@ fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut IoUring, raw:
     let mut first = 0;
     if specuse && nl > 0 && sp.tail.as_deref() == Some(hist) {
         while sp.left > 0 {
-            submit_wait(ring, broken)?;
             // none of this request's reads is queued yet: only speculative ones complete
-            for cqe in ring.completion() {
-                if cqe.user_data() & SPEC != 0 {
-                    sp.reaped(tabs, &cqe);
-                }
+            for c in submit_wait(ring, broken)?.into_iter().filter(|c| c.0 & SPEC != 0) {
+                sp.reaped(tabs, c);
             }
         }
         if !sp.bad {
@@ -377,14 +505,13 @@ fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut IoUring, raw:
         }
         let mut queued = queue(m, tabs, &ids, layers, ring, raw, 0, dio);
         while queued > 0 {
-            submit_wait(ring, broken)?;
-            for cqe in ring.completion() {
-                if cqe.user_data() & SPEC != 0 {
-                    sp.reaped(tabs, &cqe);
+            for (ud, res) in submit_wait(ring, broken)? {
+                if ud & SPEC != 0 {
+                    sp.reaped(tabs, (ud, res));
                     continue;
                 }
                 queued -= 1;
-                let (i, pi) = ((cqe.user_data() / np as u64) as usize, (cqe.user_data() % np as u64) as usize);
+                let (i, pi) = ((ud / np as u64) as usize, (ud % np as u64) as usize);
                 let e = i / per;
                 let p = &tabs.parts[e][pi];
                 let direct = dio.filter(|_| e == 0);
@@ -396,8 +523,8 @@ fn gather(m: &Model, tabs: &EngramTables, hist: &[i64], ring: &mut IoUring, raw:
                     }
                     None => (p.bytes as i32, 0),
                 };
-                if cqe.result() < want {
-                    err.get_or_insert(if cqe.result() < 0 { format!("read: {}", std::io::Error::from_raw_os_error(-cqe.result())) } else { format!("short read: {} of {want} bytes", cqe.result()) });
+                if res < want {
+                    err.get_or_insert(if res < 0 { format!("read: {}", std::io::Error::from_raw_os_error(-res)) } else { format!("short read: {res} of {want} bytes") });
                 } else if let Some(d) = direct {
                     let at = i * rb + tabs.parts[e][..pi].iter().map(|q| q.bytes).sum::<usize>();
                     // SAFETY: the completed read wrote slot np * i + pi (i < per for layer 0) up to `want` bytes

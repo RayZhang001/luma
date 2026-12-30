@@ -523,6 +523,8 @@ struct MoreGpu {
     fetch: Option<(crate::gpu::Kernel, Buf)>,
     spin: Option<crate::gpu::Kernel>,
     dev: u64,
+    /// LUMA_EVPROF: as `ev1`
+    ev: Vec<crate::gpu::Event>,
     g: Gpu,
 }
 
@@ -535,6 +537,7 @@ struct Xg<'a> {
     fetch: Option<&'a (crate::gpu::Kernel, Buf)>,
     spin: Option<crate::gpu::Kernel>,
     dev: u64,
+    ev: &'a [crate::gpu::Event],
 }
 
 /// LUMA_G1_SPIN (default on; 0 off): an expert GPU's kernels that wait for the route (`g1_spin`, `g1_fetch`)
@@ -1838,7 +1841,7 @@ impl<'m> GpuModel<'m> {
                         None
                     };
                     let (spin, fetch) = route_kernels(&g, c)?;
-                    gm.more.push(MoreGpu { exp, p, fetch, spin, dev: 0, g });
+                    gm.more.push(MoreGpu { exp, p, fetch, spin, dev: 0, ev: vec![], g });
                 }
             }
             drop(xgs);
@@ -2155,6 +2158,9 @@ impl<'m> GpuModel<'m> {
                 for _ in 0..c.n_layers * 2 {
                     gm.ev1.push(g1.timed_event()?);
                 }
+                for x in &mut gm.more {
+                    x.ev = (0..c.n_layers * 2).map(|_| x.g.timed_event()).collect::<Result<_>>()?;
+                }
                 gm.g.bind();
             }
             gm.evprof = Some(Default::default());
@@ -2217,10 +2223,10 @@ impl<'m> GpuModel<'m> {
     /// Expert GPU `i` (0: GPU1)
     fn xg(&self, i: usize) -> Xg<'_> {
         if i == 0 {
-            Xg { g: self.g1.as_ref().unwrap(), s: self.exp1.as_ref().unwrap(), p: self.g1p.as_ref(), fetch: self.g1_fetch.as_ref(), spin: self.g1_spin, dev: self.xch_dev.1 }
+            Xg { g: self.g1.as_ref().unwrap(), s: self.exp1.as_ref().unwrap(), p: self.g1p.as_ref(), fetch: self.g1_fetch.as_ref(), spin: self.g1_spin, dev: self.xch_dev.1, ev: &self.ev1 }
         } else {
             let x = &self.more[i - 1];
-            Xg { g: &x.g, s: &x.exp, p: x.p.as_ref(), fetch: x.fetch.as_ref(), spin: x.spin, dev: x.dev }
+            Xg { g: &x.g, s: &x.exp, p: x.p.as_ref(), fetch: x.fetch.as_ref(), spin: x.spin, dev: x.dev, ev: &x.ev }
         }
     }
 
@@ -2931,7 +2937,7 @@ impl<'m> GpuModel<'m> {
     /// Expert GPU `i`'s part of layer `li` (`t` tokens): wait for GPU0's picks, run the resident ones, hand the sum back.
     fn enqueue_xg(&self, i: usize, li: usize, t: usize) -> Result<()> {
         let Some(xch) = self.xch.as_deref() else { return Ok(()) };
-        let Xg { g: g1, s: s1, fetch, spin, dev: d1, .. } = self.xg(i);
+        let Xg { g: g1, s: s1, fetch, spin, dev: d1, ev: evs, .. } = self.xg(i);
         let flag = d1 + crate::handoff::xg_flag(i) as u64;
         let c = &self.m.cfg;
         let seq = self.seq_base + li as u32 + 1;
@@ -2950,7 +2956,7 @@ impl<'m> GpuModel<'m> {
             Some((k, b)) => g1.launch(*k, (t as u32, 1, 1), 640, 0, &[Arg::P(d1), Arg::I(seq as i32), Arg::I(X as i32), Arg::I((c.dim / 4) as i32), Arg::I((t * c.top_k) as i32), Arg::P(b.ptr)])?,
             None => wait_route(g1)?,
         }
-        let ev = |k: usize| if self.ev1.is_empty() || i > 0 { Ok(()) } else { g1.record(self.ev1[li * 2 + k], false) };
+        let ev = |k: usize| if evs.is_empty() { Ok(()) } else { g1.record(evs[li * 2 + k], false) };
         ev(0)?;
         // picks, weights and x from route_fetch's one read of them, or where GPU0 published them, and the sum written where
         // GPU0 reads it (mapped host memory): no copies around the experts (an htod + dtoh cost ~16 us per layer)
@@ -3371,15 +3377,16 @@ impl<'m> GpuModel<'m> {
                 *acc.entry("7 combine -> next layer").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 7], self.ev0[(li + 1) * EV_N])? as f64;
             }
         }
-        if let Some(g1) = self.g1.as_ref() {
+        for x in (0..self.n_xg()).map(|i| (i, self.xg(i))) {
+            let (work, wait) = [("gpu1: experts", "gpu1: experts -> next route"), ("gpu2: experts", "gpu2: experts -> next route"), ("gpu3: experts", "gpu3: experts -> next route")][x.0];
             for li in 0..self.m.cfg.n_layers {
-                *acc.entry("gpu1: experts").or_insert(0f64) += g1.elapsed_ms(self.ev1[li * 2], self.ev1[li * 2 + 1])? as f64;
+                *acc.entry(work).or_insert(0f64) += x.1.g.elapsed_ms(x.1.ev[li * 2], x.1.ev[li * 2 + 1])? as f64;
                 if li + 1 < self.m.cfg.n_layers {
-                    *acc.entry("gpu1: experts -> next route").or_insert(0f64) += g1.elapsed_ms(self.ev1[li * 2 + 1], self.ev1[(li + 1) * 2])? as f64;
+                    *acc.entry(wait).or_insert(0f64) += x.1.g.elapsed_ms(x.1.ev[li * 2 + 1], x.1.ev[(li + 1) * 2])? as f64;
                 }
             }
-            self.g.bind();
         }
+        self.g.bind();
         let p = self.evprof.as_mut().unwrap();
         for (k, v) in acc {
             *p.entry(k).or_default() += v;

@@ -405,7 +405,7 @@ outputs, a switch leaves them bit-identical.
 | `LUMA_ENGRAM_WARM_MARGIN_GB` | `3` | Available host RAM (GiB) that must remain to pack or warm an Engram layer's FP8 scales at load |
 | `LUMA_PF_ENGRAM_FP16_ACC` | off | *Experimental.* `1`: use cuBLAS FP16 accumulation with `engram_gate_t_f16` for the multi-pass Engram KV projection in prefill. Changes outputs |
 | `LUMA_PF_ENGRAM_ODIRECT` | on | The first Engram layer's FP8 weights are read with O_DIRECT in prefill, so they do not evict the warmed scales |
-| `LUMA_PF_ENGRAM_URING` | `6` | Prefill Engram O_DIRECT worker threads using `io_uring` (QD=128 per thread, clamped `1..16`, bit-exact); `0`: fall back to 128-thread `pread` |
+| `LUMA_PF_ENGRAM_URING` | `6` | Prefill Engram O_DIRECT worker threads using `io_uring` (QD=128 per thread, clamped `1..16`, bit-exact); `0`, or where the process may not use `io_uring` (some containers): fall back to 128-thread `pread` |
 | `LUMA_PF_ENGRAM_MMAP` | on | The warmed scale tensor is read from a memory mapping instead of one `pread` per row |
 | `LUMA_PF_ENGRAM_NOZERO` | on | Skips the single-threaded zero fill of the Engram row buffer before its parallel writes |
 | `LUMA_PF_SHIP_OVERLAP` | on | Rows for GPU1 are shipped on GPU0's side stream right after each attention pass, behind the remaining passes |

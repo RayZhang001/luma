@@ -631,7 +631,7 @@ fn pf_engram_uring() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("LUMA_PF_ENGRAM_URING").ok().and_then(|v| v.parse::<usize>().ok()).map_or(6, |n| if n == 0 { 0 } else { n.clamp(1, 16) })
     });
-    *N
+    if *N > 0 && engram_io::uring_ok() { *N } else { 0 }
 }
 
 /// [DS-P41] LUMA_PF_ENGRAM_NOZERO (default on; =0 off): avoid single-thread zero-fill of engram `ubuf` before parallel first-touch writes.

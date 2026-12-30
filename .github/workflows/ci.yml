@@ -67,9 +67,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends "cuda-nvcc-${CUDA_PKG}" "cuda-cudart-dev-${CUDA_PKG}"
           "${CUDA_DIR}/bin/nvcc" --version
       - uses: dtolnay/rust-toolchain@stable
+      # as in the cpu job: the cached proc-macros are native code that rustc loads, and crash it on another runner model
+      - name: CPU features
+        id: cpu
+        run: echo "key=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine
+          key: kernels-${{ steps.cpu.outputs.key }}
       # build.rs compiles src/kernels/luma.cu into one fatbin with its own nvcc flags, one -gencode per CUDA_ARCHS entry,
       # and the build type-checks the CUDA-only Rust code; cudarc loads the driver at run time, so no GPU or driver is
       # needed. Nothing is run.

@@ -468,7 +468,7 @@ impl GpuModel<'_> {
             s.g.launch(s.k["pass_ring_store"], (t as u32, 1, 1), 128, 0, &[Arg::P(win), Arg::P(p.win.ptr), i(w), i(hd), i(s.pos), i((li + 1) * PASS_T)])?;
             s.pass_mixes(p, li, true, t)
         })?;
-        self.enqueue_gpu1_layer(li, t)?;
+        self.enqueue_xg_layer(li, t)?;
         self.g.bind();
         let collapse = li + 1 == c.n_layers || !c.engram_layers.contains(&(li + 1));
         self.pass_moe(p, li, t, collapse)?;
@@ -741,15 +741,13 @@ impl GpuModel<'_> {
             self.ds_ahead(t)?;
         }
         self.hc_join()?;
-        let use1 = self.exp1.is_some();
+        let use1 = self.n_xg();
         let (nw, round) = if li + 1 < c.n_layers { (self.layers[li + 1].attn_norm.ptr, 1) } else { (self.out_norm.ptr, 0) };
         if self.tail_cl() {
             // (waits for both flags in its kernel)
             return self.g.launch_cluster(self.k["combine_tail_cl"], (8 * t as u32, 1, 1), 128, 0, &[Arg::P(p.a.ptr), Arg::P(self.out0.ptr), Arg::P(d0), i(d), Arg::I(use1 as i32), Arg::P(p.h.ptr), Arg::P(p.mix_f.ptr), Arg::P(nw), Arg::P(p.x.ptr), Arg::F(c.eps), Arg::I(round), Arg::I(collapse as i32), Arg::I(seq as i32)], 8);
         }
-        if use1 {
-            self.flag_wait(d0 + handoff::GPU1 as u64, seq)?;
-        }
+        self.xg_wait(seq)?;
         self.flag_wait(d0 + handoff::CPU as u64, seq)?;
         self.g.launch(self.k["combine_post_pre_norm_rows"], (t as u32, 1, 1), 1024, 0, &[Arg::P(p.a.ptr), Arg::P(self.out0.ptr), Arg::P(d0), i(d), Arg::I(1), Arg::I(use1 as i32), Arg::P(p.h.ptr), Arg::P(p.mix_f.ptr), Arg::P(nw), Arg::P(p.x.ptr), Arg::F(c.eps), Arg::I(round), Arg::I(collapse as i32)])
     }

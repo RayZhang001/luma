@@ -2302,7 +2302,9 @@ __device__ __forceinline__ void m1f_gemv_k(const unsigned char *__restrict__ wba
         acc[i] = __fmaf_rn(xr[2 * g + (i & 1) + 8 * (i >> 1)], __uint_as_float(b) - 8389118.f, acc[i]);  // B - 510, exact
       }
   }
-  const float f = (887.f / 131072.f) * ((acc[0] + acc[1]) + (acc[2] + acc[3])) - (238.f / 131072.f) * xs;
+  // (which product is fused is spelled out: the compiler chose differently for sm_86 and sm_120, and the several-row
+  // kernels must give the same bits)
+  const float f = __fmaf_rn(-(238.f / 131072.f), xs, (887.f / 131072.f) * ((acc[0] + acc[1]) + (acc[2] + acc[3])));
   part[((size_t)bidx * S + s) * n + 16 * nb + c] = f;
   __threadfence();
   __syncthreads();
@@ -2409,7 +2411,7 @@ __device__ __forceinline__ void m1f_gemv_rows_k(const unsigned char *__restrict_
   for (int r = 0; r < T; r++) {
     const float xs = (wsum[r][0] + wsum[r][1]) + (wsum[r][2] + wsum[r][3]);
     const float as = (acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]);
-    // the product m1f_gemv_pipe_k's compiled form fuses (either choice is within the source's a * b - c * d)
+    // (fused as in m1f_gemv_pipe_k)
     const float f = __fmaf_rn(-(238.f / 131072.f), xs, (887.f / 131072.f) * as);
     part[(((size_t)bidx * S + s) * T + r) * n + 16 * nb + c] = f;
   }
@@ -2694,7 +2696,9 @@ __device__ __forceinline__ void m1f_gemv_pipe_k(const unsigned char *__restrict_
 #pragma unroll
     for (int q = 0; q < B; q++) mac(rb[q], t + B + q);
   }
-  const float f = (887.f / 131072.f) * ((acc[0] + acc[1]) + (acc[2] + acc[3])) - (238.f / 131072.f) * xs;
+  // (which product is fused is spelled out: the compiler chose differently for sm_86 and sm_120, and the several-row
+  // kernels must give the same bits)
+  const float f = __fmaf_rn(-(238.f / 131072.f), xs, (887.f / 131072.f) * ((acc[0] + acc[1]) + (acc[2] + acc[3])));
   part[((size_t)bidx * S + s) * n + 16 * nb + c] = f;
   __threadfence();
   __syncthreads();

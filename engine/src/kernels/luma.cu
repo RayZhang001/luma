@@ -1390,6 +1390,11 @@ extern "C" __global__ void add_inplace(float *y, const float *x, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] += x[i];
 }
+extern "C" __global__ void add_bf16_inplace(float *y, const __nv_bfloat16 *x, int n) {
+  pdl_entry();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] += __bfloat162float(x[i]);
+}
 
 // [DS-P33] LUMA_PF_TAIL_DMA: fused add_inplace(a, g1) + round_bf16 + hc_post in one pass over VRAM (`a` is dead after
 // hc_post so not written back). Bit-exact to add_inplace + round_bf16 + hc_post (`__fadd_rn` prevents FMA). grid T, block 256.
@@ -1971,6 +1976,15 @@ extern "C" __global__ void swiglu_s(const float *g, const float *u, float *h, in
 #define XCH_SEL 256
 #define XCH_WTS 512
 #define XCH_X 1024
+// expert GPUs past GPU1 (handoff.rs MORE): GPU 2 + j's flag at XCH_MORE + 64 j, its sums [T][dim] f32 at XCH_MORE + 256 + 32 dim j
+#define XCH_MORE ((1 << 20) + 4096)
+
+// the sums of the `n` - 1 expert GPUs past GPU1 (n = 2, 3) for value i of [T][dim]: both read before they are added
+__device__ __forceinline__ float more_sums(const uint8_t *xch, int dim, int n, size_t i) {
+  const volatile float *y = (const volatile float *)(xch + XCH_MORE + 256);
+  const float a = y[i], b = n > 2 ? y[i + 8 * (size_t)dim] : 0.f;
+  return a + b;
+}
 
 // copy this layer's picks and expert inputs (T tokens, k picks each) to mapped host memory, then route_flag = seq.
 // grid 1, block 1024
@@ -2383,6 +2397,7 @@ extern "C" __global__ void combine_experts(float *a, const float *out0, const ui
   float v = a[i] + out0[i];
   if (use_cpu) v += yc[i];
   if (use_gpu1) v += y1[i];
+  if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, i);
   a[i] = bf16r(v);
 }
 
@@ -2403,6 +2418,7 @@ extern "C" __global__ void combine_defer(float *a, const float *out0, const uint
   v += yc[i];
   if (own_off >= 0) v += ((const volatile float *)(xch + own_off))[i];
   if (use_gpu1) v += y1[i];
+  if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, i);
   a[i] = bf16r(v);
   if (inj_off >= 0) {
     float y = ((const volatile float *)(xch + inj_off))[i];
@@ -5007,6 +5023,7 @@ extern "C" __global__ __launch_bounds__(1024) void combine_post_pre_norm_rows(
       float v = a[i] + out0[i];
       if (use_cpu) v += yc[i];
       if (use_gpu1) v += y1[i];
+      if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, at + i);
       float xv = bf16r(v);
       float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
 #pragma unroll
@@ -5193,6 +5210,7 @@ extern "C" __global__ void combine_post_pre_mb(const float *__restrict__ a, cons
   float v = a[i] + out0[i];
   if (use_cpu) v += yc[i];
   if (use_gpu1) v += y1[i];
+  if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, i);
   float xv = bf16r(v);
   const float *m = mixes;
   float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
@@ -5299,6 +5317,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void combine_post_pre_norm(
       float v = a[i] + out0[i];
       if (use_cpu) v += yc[i];
       if (use_gpu1) v += y1[i];
+      if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, i);
       float xv = bf16r(v);
       float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
 #pragma unroll
@@ -5340,6 +5359,7 @@ extern "C" __global__ void combine_defer_post_pre_mb(const float *__restrict__ a
   v += yc[i];
   if (own_off >= 0) v += ((const volatile float *)(xch + own_off))[i];
   if (use_gpu1) v += y1[i];
+  if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, i);
   float xv = bf16r(v);
   float r[4] = {h[i], h[dim + i], h[2 * dim + i], h[3 * dim + i]};
   if (inj_off >= 0) {

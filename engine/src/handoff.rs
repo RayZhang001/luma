@@ -140,17 +140,29 @@ pub fn lane_out_off(dim: usize) -> usize {
 /// LUMA_LANE: the arena's device address (GpuModel sets it when it builds the lane), for the plans' pointers
 pub static LANE_ARENA_DEV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The expert GPUs past GPU1 (LUMA_GPUS): their flags, 64 bytes apart, then their sums [MAXT][dim] f32 each (luma.cu XCH_MORE)
+const MORE: usize = DIAG + 4096;
+/// expert GPUs besides GPU0 at most
+pub const MAX_XG: usize = 3;
+/// expert GPU `i`'s flag (0: GPU1), raised to a layer's sequence number once its sums are in place
+pub fn xg_flag(i: usize) -> usize {
+    if i == 0 { GPU1 } else { MORE + 64 * (i - 1) }
+}
+
 pub struct Xch {
     pub buf: HostBuf,
     pub dim: usize,
 }
 
 impl Xch {
-    pub fn new(dim: usize) -> Result<Xch> {
+    /// `xg`: the expert GPUs besides GPU0
+    pub fn new(dim: usize, xg: usize) -> Result<Xch> {
+        anyhow::ensure!(xg <= MAX_XG, "exchange: {xg} expert GPUs besides GPU0 (at most {MAX_XG})");
         anyhow::ensure!(y_def_off(1, dim) + MAXT * 4 * dim <= PRED2, "exchange: dim {dim} too large");
         // LUMA_LANE's raw outputs (up to two experts x two matrices x 9 blocks of 256) below PRED2 as well
         anyhow::ensure!(lane_out_off(dim) + 2 * 18 * 256 * 4 <= PRED2, "exchange: dim {dim} too large for the lane");
-        Ok(Xch { buf: HostBuf::new((X + 5 * MAXT * 4 * dim).max(DIAG + 16 * 64))?, dim })
+        let more = if xg > 1 { MORE + 256 + (xg - 1) * MAXT * 4 * dim } else { 0 };
+        Ok(Xch { buf: HostBuf::new((X + 5 * MAXT * 4 * dim).max(DIAG + 16 * 64).max(more))?, dim })
     }
     pub fn at<T>(&self, off: usize) -> *mut T {
         unsafe { self.buf.host_ptr().add(off) as *mut T }
@@ -184,9 +196,9 @@ impl Xch {
     pub fn y_cpu(&self, t: usize) -> &mut [f32] {
         unsafe { std::slice::from_raw_parts_mut(self.at(X + 32 * self.dim), t * self.dim) }
     }
-    /// byte offset of GPU1's sums [t][dim]: its down kernel writes them there, combine_experts reads them
-    pub fn y_gpu1_off(&self) -> usize {
-        X + 64 * self.dim
+    /// byte offset of expert GPU `i`'s sums [t][dim] (0: GPU1): its down kernel writes them there, combine_experts reads them
+    pub fn y_xg_off(&self, i: usize) -> usize {
+        if i == 0 { X + 64 * self.dim } else { MORE + 256 + (i - 1) * MAXT * 4 * self.dim }
     }
 }
 

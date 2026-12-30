@@ -174,7 +174,7 @@ that path. All of them leave outputs bit-identical unless the row says otherwise
 |---|---|---|
 | `LUMA_QACT_512` | on | AVX-512 activation quantization for the CPU experts (`cpu/qdot.rs`); `0` uses the AVX2 version |
 | `LUMA_POOL_DEP` | on | ggml routed experts on the CPU: each down unit starts once all blocks of its expert's h are quantized instead of waiting on a barrier after gate / up; `0` keeps the barrier |
-| `LUMA_T16_ISA` | best available | CPU kernel for T16 experts: `scalar`, `vnni` (AVX-VNNI), `vnni512` or `zmm` (the default with AVX-512 BW). `scalar` also selects the scalar EXL3 kernel |
+| `LUMA_T16_ISA` | best available | CPU kernel for T16 experts: `scalar`, `vnni` (AVX-VNNI), `vnni512` or `zmm` (the default with AVX-512 BW). `scalar` and `avx2` also select the scalar and the plain AVX2 EXL3 kernel |
 | `LUMA_T16_KEEP_SCRATCH` | on | `forward_t16`'s per-call scratch only grows; `0` resizes it to each call's expert count |
 | `LUMA_T16_MIX` | on | Each CPU worker alternates its gate / up units between experts its last prefetch loaded into its caches and the others, so DRAM streams while it computes; `0` takes them in order |
 | `LUMA_T16_MULTI` | on | Multi-token T16 GEMVs on the CPU; `0` runs one GEMV per token (a baseline for benchmarks) |
@@ -333,6 +333,7 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_CAND_LATE` | on | The candidate layer's block top-k and compaction are deferred behind attention and the output projection; `0` restores the earlier order |
 | `LUMA_DUAL_K_FUSE` | on | In one-token decode, fuse a dual-K EXL3 layer's two quantization-type pairs (`1.5`–`3`-bit) into one 5-kernel pass per GPU (preserving the two-pass accumulation order, bit-identical); `0` runs the two type pairs as separate passes |
 | `LUMA_G1_SPLIT` | on | In one-token decode with the fused tail, a dual-K layer's two quantization-type pairs on GPU1 run on GPU1's two streams at once, each sum in its own row of the exchange slot, added by GPU0's combine in the one-stream order (the same bits); `0` runs them one after the other. Skipped automatically on layers fused by `LUMA_DUAL_K_FUSE` |
+| `LUMA_GPUS` | `2` | *Experimental.* With `--gpu1-gb`: how many GPUs the model uses, at most 4. Those after the second hold `--gpu1-gb` of experts each and compute them beside it, in decode and in prefill; they lend no memory (`LUMA_G1_LEND`) and take no part in `LUMA_TRADE` |
 | `LUMA_G1_SPIN` | on | GPU1 waits for each layer's route in a spinning kernel that also copies the picks and the experts' input over, once; `0` uses `cuStreamWaitValue32`, and each expert kernel reads them from host memory |
 | `LUMA_WAIT_EARLY` | on | GPU0's stream waits for the decode FFN half's hyper-connection mixes and GPU1's flags before the CPU's flag instead of after it; `0` restores the earlier order |
 | `LUMA_L2PF` | `all` | Which of the next layer's attention weights are pulled into L2 during the CPU wait: `all` (the whole layer, about 97 MB), `qakv` (q_a and kv only, about 7.5 MB) or `off`. The values read are the same |

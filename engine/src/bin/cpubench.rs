@@ -1,9 +1,10 @@
 //! CPU expert kernel benchmark: weight GB/s per format and thread count over 64 experts (far beyond L3),
 //! ms per layer for 6 mixed-type experts, and the pool's fixed per-call overhead.
-//! cargo run --release --bin cpubench [-- quick] [fmt=Q2_0] [t16]
+//! cargo run --release --bin cpubench [-- quick] [fmt=Q2_0] [t16 [exl3]]
 //! LUMA_BENCH_CPUS=a,b,..: the CPUs to run on (the first one for single-thread rates, the next ones for
 //! the pools, the last for the spinning caller); default 0.. (one thread per P-core at 8). `t16`: only the T16 rows
-//! (in-cache kernel rate and 6-expert layer calls of dsx-t16's two layer mixes next to IQ2_XXS and IQ1_M).
+//! (in-cache kernel rate and 6-expert layer calls of dsx-t16's two layer mixes next to IQ2_XXS and IQ1_M), with `exl3`
+//! only EXL3's of them.
 
 use luma::cpu::moe::{CpuMoe, ExpertW};
 use luma::cpu::pool::{Ctx, Pool};
@@ -170,7 +171,11 @@ fn t16_bench(nexp: usize, threads: &[usize], rng: &mut Rng) {
     use GType::*;
     luma::cpu::pool::pin_to(cpus(1)[0]);
     println!("T16 / EXL3 mul1 kernels: {:?}; in-cache rate, 1 thread (64 outputs x 5120 inputs, L2-resident)", isa());
+    let exl3 = std::env::args().any(|a| a == "exl3");
     for ty in [T16K15, T16K2, T16K25, Exl3M1K15, Exl3M1K2, Exl3M1K25, Exl3M1K3] {
+        if exl3 && !luma::t16::mul1(ty) {
+            continue;
+        }
         let (k2, m1) = (luma::t16::k2(ty).unwrap(), luma::t16::mul1(ty));
         let m = t16_mat(ty, DIM, INTER, rng);
         let bytes = 4 * (DIM / 16) * luma::t16::tile_bytes(k2);
@@ -223,6 +228,9 @@ fn t16_bench(nexp: usize, threads: &[usize], rng: &mut Rng) {
     println!("\n6-expert layer calls streamed from RAM, {nexp} experts per set");
     println!("{:12} {:>7} {:>9} {:>16} {:>16}", "set", "threads", "MB/call", "T=1 GB/s (ms)", "T=6 GB/s (ms)");
     for (name, gu, dn) in [("T16 1.5/2", T16K15, T16K2), ("T16 2/2.5", T16K2, T16K25), ("EXL3 1.5", Exl3M1K15, Exl3M1K15), ("EXL3 2", Exl3M1K2, Exl3M1K2), ("T16 2.5", T16K25, T16K25), ("EXL3 2.5", Exl3M1K25, Exl3M1K25), ("EXL3 3", Exl3M1K3, Exl3M1K3), ("IQ2_XXS", Iq2Xxs, Iq2Xxs), ("IQ1_M", Iq1M, Iq1M)] {
+        if exl3 && !(luma::t16::mul1(gu) && luma::t16::mul1(dn)) {
+            continue;
+        }
         let exs = make(&[(gu, dn)], nexp, rng);
         let ew = views(&exs);
         let mb = ew[..6].iter().map(|e| e.bytes()).sum::<usize>() as f64 / 1e6;

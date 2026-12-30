@@ -21,6 +21,8 @@ pub const C_0: f32 = 2.4375;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Isa {
     Scalar,
+    /// AVX2 without VNNI: prep, post and EXL3's kernel (m1k); T16's own gemv runs the scalar decode
+    Avx2,
     /// AVX2 + AVX-VNNI (vpdpbusd, VEX)
     Vnni,
     /// AVX-512 VNNI + VL (vpdpbusd, EVEX, on ymm)
@@ -32,7 +34,7 @@ pub enum Isa {
 }
 
 /// the kernel for this CPU (read once): AVX-512 on zmm if present (with VBMI: zmmv), else AVX-VNNI, else AVX-512 VNNI
-/// on ymm, else scalar; LUMA_T16_ISA=scalar | vnni | vnni512 | zmm | zmmv forces one (benchmarks)
+/// on ymm, else scalar; LUMA_T16_ISA=scalar | avx2 | vnni | vnni512 | zmm | zmmv forces one (benchmarks)
 static ISA: std::sync::LazyLock<Isa> = std::sync::LazyLock::new(|| {
     #[cfg(target_arch = "x86_64")]
     {
@@ -43,6 +45,7 @@ static ISA: std::sync::LazyLock<Isa> = std::sync::LazyLock::new(|| {
         let zmmv = zmm && is_x86_feature_detected!("avx512vbmi");
         match std::env::var("LUMA_T16_ISA").as_deref() {
             Ok("scalar") => Isa::Scalar,
+            Ok("avx2") if base => Isa::Avx2,
             Ok("vnni512") if v512 => Isa::Vnni512,
             Ok("vnni") if vnni => Isa::Vnni,
             Ok("zmm") if zmm => Isa::Zmm,
@@ -50,6 +53,7 @@ static ISA: std::sync::LazyLock<Isa> = std::sync::LazyLock::new(|| {
             _ if zmm => Isa::Zmm,
             _ if vnni => Isa::Vnni,
             _ if v512 => Isa::Vnni512,
+            _ if base => Isa::Avx2,
             _ => Isa::Scalar,
         }
     }
@@ -100,7 +104,7 @@ pub fn prep_group(x: &[f32], suh: &[u8], gr: usize, a: &mut Act) {
         return unsafe { vz::prep_group(x, suh, gr, a) };
     }
     #[cfg(target_arch = "x86_64")]
-    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+    if matches!(isa(), Isa::Avx2 | Isa::Vnni | Isa::Vnni512) {
         return unsafe { vy::prep_group(x, suh, gr, a) };
     }
     prep_group_scalar(x, suh, gr, a)
@@ -115,7 +119,7 @@ pub(super) fn prep_group_m1_fast(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, 
         return true;
     }
     #[cfg(target_arch = "x86_64")]
-    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+    if matches!(isa(), Isa::Avx2 | Isa::Vnni | Isa::Vnni512) {
         unsafe { vy::prep_group_m1(x, suh, gr, a, write_x1, write_x2) };
         return true;
     }
@@ -158,7 +162,7 @@ pub fn post_block(y: &mut [f32], svh: &[u8], o: usize) {
         return unsafe { vz::post_block(y, svh, o) };
     }
     #[cfg(target_arch = "x86_64")]
-    if matches!(isa(), Isa::Vnni | Isa::Vnni512) {
+    if matches!(isa(), Isa::Avx2 | Isa::Vnni | Isa::Vnni512) {
         return unsafe { vy::post_block(y, svh, o) };
     }
     post_block_scalar(y, svh, o)

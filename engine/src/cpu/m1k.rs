@@ -27,11 +27,30 @@ pub(super) fn prep_opt() -> bool {
     *ON
 }
 
+/// plain AVX2 kernel (AMD Zen 2 / Zen 3, Intel before Alder Lake): no VNNI of either kind. LUMA_T16_ISA=avx2 forces it.
+fn simd_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("LUMA_T16_ISA").as_deref() != Ok("scalar")
+                && is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("f16c")
+        });
+        *ON && !simd() && !simd_vnni()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 /// one 256-input group (`x`: its values): direct AVX-512 x1/x2 packing for `n_toks` active tokens when SIMD is active and
 /// `LUMA_M1K_PREP != 0`, skipping dead `x4` and unused `x2`/`x1` stores; bit-identical to `prep_group`
 pub fn prep_group_for(x: &[f32], suh: &[u8], gr: usize, a: &mut Act, n_toks: usize) {
-    if prep_opt() && (simd() || simd_vnni()) {
-        let (wx1, wx2) = if !multi() || n_toks < 4 {
+    if prep_opt() && (simd() || simd_vnni() || simd_avx2()) {
+        // (the plain AVX2 kernel reads x2 for any number of tokens)
+        let (wx1, wx2) = if simd_avx2() {
+            (false, true)
+        } else if !multi() || n_toks < 4 {
             (true, false)
         } else if n_toks % 8 == 0 || n_toks % 8 >= 4 {
             (false, true)
@@ -77,7 +96,7 @@ fn simd() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("LUMA_T16_ISA").as_deref() != Ok("scalar")
+            !matches!(std::env::var("LUMA_T16_ISA").as_deref(), Ok("scalar" | "avx2"))
                 && is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
                 && is_x86_feature_detected!("avx512vl")
@@ -98,7 +117,7 @@ fn simd_vnni() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var("LUMA_T16_ISA").as_deref() != Ok("scalar")
+            !matches!(std::env::var("LUMA_T16_ISA").as_deref(), Ok("scalar" | "avx2"))
                 && is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("avxvnni")
                 && is_x86_feature_detected!("fma")
@@ -127,6 +146,10 @@ pub fn gemv_groups(m: &[u8], k2: usize, k: usize, n: usize, a: &Act, nb0: usize,
     if simd_vnni() {
         return unsafe { ymmv::gemv(m, k2, k, n, a, nb0, nb1, out, g0, g1) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if simd_avx2() {
+        return unsafe { ymm::gemv_multi(m, k2, k, n, &[a], nb0, nb1, &mut [out], g0, g1) };
+    }
     gemv_scalar_g(m, k2, k, n, a, nb0, nb1, out, g0, g1)
 }
 
@@ -147,6 +170,10 @@ pub fn gemv_multi_groups(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act],
     #[cfg(target_arch = "x86_64")]
     if multi() && simd_vnni() {
         return unsafe { ymmv::gemv_multi(m, k2, k, n, acts, nb0, nb1, outs, g0, g1) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if multi() && simd_avx2() {
+        return unsafe { ymm::gemv_multi(m, k2, k, n, acts, nb0, nb1, outs, g0, g1) };
     }
     for (a, o) in acts.iter().zip(outs.iter_mut()) {
         gemv_groups(m, k2, k, n, a, nb0, nb1, o, g0, g1);
@@ -390,7 +417,7 @@ mod ymmv {
     }
 
     #[inline(always)]
-    const fn params(k2: usize, g: usize) -> (isize, usize, [i32; 4], [i32; 4]) {
+    pub(super) const fn params(k2: usize, g: usize) -> (isize, usize, [i32; 4], [i32; 4]) {
         let p0a = 8 * g;
         let p0b = 8 * g + 4;
         let ea = (hend_c(k2, p0a + 3) - 1) / 8;
@@ -434,7 +461,7 @@ mod ymmv {
     /// zero branches, and zero stack-array store-to-load stalls.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn load_d_pair<const K2: usize, const G: usize>(t: *const u8) -> (__m256i, __m256i) {
+    pub(super) unsafe fn load_d_pair<const K2: usize, const G: usize>(t: *const u8) -> (__m256i, __m256i) {
         unsafe {
             let (_, delta, _, _) = params(K2, G);
             let p0 = _mm256_setr_epi64x(
@@ -486,7 +513,7 @@ mod ymmv {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
+    pub(super) unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
         unsafe {
             let (base, delta, _, _) = params(K2, G);
             let off_h = base + if H == 0 { 0 } else { delta as isize };
@@ -797,6 +824,183 @@ mod ymmv {
     }
 }
 
+/// EXL3 mul1 on plain AVX2 (no VNNI). Two windows of a tile row share a dword's 16-bit halves, W = [w, w'], and the state's
+/// product with MUL1 is taken on 16-bit multiplies: its low half L = lo(W m0), its high half H = hi(W m0) + lo(W m1) (mod
+/// 2^16). The four bytes of L and H summed per half are the two byte sums [B, B'] (<= 1,020), and one vpmaddwd with the
+/// pair [q, q'] (`Act::x2`) adds q B + q' B'. Every step is exact, so the integers are the other kernels'.
+#[cfg(target_arch = "x86_64")]
+mod ymm {
+    use super::ymmv::{load_d_pair, load_d_single, params};
+    use super::*;
+    use std::arch::x86_64::*;
+
+    struct K {
+        m0: __m256i,
+        m1: __m256i,
+        ones: __m256i,
+    }
+
+    /// [B(window with shift `sa`), B(window with shift `sb`)] of each dword of `d` (0 <= sa, sb <= 16)
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sums(d: __m256i, sa: i32, sb: i32, c: &K) -> __m256i {
+        let w = _mm256_blend_epi16::<0xAA>(_mm256_srl_epi32(d, _mm_cvtsi32_si128(sa)), _mm256_sll_epi32(d, _mm_cvtsi32_si128(16 - sb)));
+        let l = _mm256_mullo_epi16(w, c.m0);
+        let h = _mm256_add_epi16(_mm256_mulhi_epu16(w, c.m0), _mm256_mullo_epi16(w, c.m1));
+        _mm256_add_epi16(_mm256_maddubs_epi16(l, c.ones), _mm256_maddubs_epi16(h, c.ones))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn add<const N: usize>(acc: &mut [__m256i; N], b: __m256i, x: &[*const i32; N], at: usize) {
+        unsafe {
+            for j in 0..N {
+                acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(b, _mm256_set1_epi32(*x[j].add(at))));
+            }
+        }
+    }
+
+    /// quad `G` of a tile, its 16 columns (up to three tokens: both halves' accumulators fit in registers)
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn quad<const N: usize, const K2: usize, const G: usize>(t: *const u8, kb: usize, x: &[*const i32; N], c: &K, acc: &mut [[__m256i; N]; 2]) {
+        unsafe {
+            let (_, _, s0, s1) = params(K2, G);
+            let (d0, d1) = load_d_pair::<K2, G>(t);
+            let [a0, a1] = acc;
+            let at = 8 * kb + G;
+            add(a0, sums(d0, s0[0], s0[1], c), x, at);
+            add(a1, sums(d1, s1[0], s1[1], c), x, at);
+            add(a0, sums(d0, s0[2], s0[3], c), x, at + 4);
+            add(a1, sums(d1, s1[2], s1[3], c), x, at + 4);
+        }
+    }
+
+    /// quad `G` of a tile, columns 8 H .. 8 H + 8
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn quad_half<const N: usize, const K2: usize, const G: usize, const H: usize>(t: *const u8, kb: usize, x: &[*const i32; N], c: &K, acc: &mut [__m256i; N]) {
+        unsafe {
+            let (_, _, s0, s1) = params(K2, G);
+            let sh = if H == 0 { s0 } else { s1 };
+            let d = load_d_single::<K2, G, H>(t);
+            let at = 8 * kb + G;
+            add(acc, sums(d, sh[0], sh[1], c), x, at);
+            add(acc, sums(d, sh[2], sh[3], c), x, at + 4);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn half<const N: usize, const K2: usize, const H: usize>(col: *const u8, gr: usize, x: &[*const i32; N], c: &K) -> [__m256i; N] {
+        unsafe {
+            let mut acc = [_mm256_setzero_si256(); N];
+            for kb in 16 * gr..16 * gr + 16 {
+                let t = col.add(kb * 16 * K2);
+                quad_half::<N, K2, 0, H>(t, kb, x, c, &mut acc);
+                quad_half::<N, K2, 1, H>(t, kb, x, c, &mut acc);
+                quad_half::<N, K2, 2, H>(t, kb, x, c, &mut acc);
+                quad_half::<N, K2, 3, H>(t, kb, x, c, &mut acc);
+            }
+            acc
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemv_n<const N: usize, const K2: usize>(m: &[u8], k: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
+        unsafe {
+            let c = K { m0: _mm256_set1_epi16(t16::MUL1 as u16 as i16), m1: _mm256_set1_epi16((t16::MUL1 >> 16) as u16 as i16), ones: _mm256_set1_epi8(1) };
+            let x: [*const i32; N] = std::array::from_fn(|i| acts[i].x2.as_ptr());
+            let cb = _mm256_set1_ps(C_B);
+            for nb in nb0..nb1 {
+                let mut f = [[_mm256_setzero_ps(); 2]; N];
+                if g0 > 0 {
+                    for i in 0..N {
+                        let op = outs[i].as_ptr().add((nb - nb0) * 16);
+                        f[i] = [_mm256_loadu_ps(op), _mm256_loadu_ps(op.add(8))];
+                    }
+                }
+                let col = m.as_ptr().add(nb * (k / 16) * 16 * K2);
+                for gr in g0..g1 {
+                    let acc = if N < 4 {
+                        let mut acc = [[_mm256_setzero_si256(); N]; 2];
+                        for kb in 16 * gr..16 * gr + 16 {
+                            let t = col.add(kb * 16 * K2);
+                            quad::<N, K2, 0>(t, kb, &x, &c, &mut acc);
+                            quad::<N, K2, 1>(t, kb, &x, &c, &mut acc);
+                            quad::<N, K2, 2>(t, kb, &x, &c, &mut acc);
+                            quad::<N, K2, 3>(t, kb, &x, &c, &mut acc);
+                        }
+                        acc
+                    } else {
+                        [half::<N, K2, 0>(col, gr, &x, &c), half::<N, K2, 1>(col, gr, &x, &c)]
+                    };
+                    for j in 0..N {
+                        let s = *acts[j].s.get_unchecked(gr);
+                        let off = _mm256_set1_epi32(510 * s);
+                        let c1s = _mm256_set1_ps(C_1 * s as f32);
+                        let dd = _mm256_set1_ps(*acts[j].d.get_unchecked(gr));
+                        for h in 0..2 {
+                            f[j][h] = _mm256_fmadd_ps(dd, _mm256_fmsub_ps(cb, _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[h][j], off)), c1s), f[j][h]);
+                        }
+                    }
+                }
+                for i in 0..N {
+                    let op = outs[i].as_mut_ptr().add((nb - nb0) * 16);
+                    _mm256_storeu_ps(op, f[i][0]);
+                    _mm256_storeu_ps(op.add(8), f[i][1]);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemv_nk<const N: usize>(m: &[u8], k2: usize, k: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
+        unsafe {
+            match k2 {
+                3 => gemv_n::<N, 3>(m, k, acts, nb0, nb1, outs, g0, g1),
+                4 => gemv_n::<N, 4>(m, k, acts, nb0, nb1, outs, g0, g1),
+                5 => gemv_n::<N, 5>(m, k, acts, nb0, nb1, outs, g0, g1),
+                6 => gemv_n::<N, 6>(m, k, acts, nb0, nb1, outs, g0, g1),
+                8 => gemv_n::<N, 8>(m, k, acts, nb0, nb1, outs, g0, g1),
+                _ => unreachable!("m1k: unsupported k2={k2}"),
+            }
+        }
+    }
+
+    /// up to 8 tokens per decode of a tile
+    #[target_feature(enable = "avx2,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn gemv_multi(m: &[u8], k2: usize, k: usize, n: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
+        unsafe {
+            assert_eq!(acts.len(), outs.len());
+            assert!(((3..=6).contains(&k2) || k2 == 8) && m.len() >= t16::trellis_bytes(k2, k, n) + 16 && nb0 < nb1 && nb1 <= n / 16);
+            for (a, o) in acts.iter().zip(outs.iter()) {
+                assert!(a.x2.len() >= k / 2 && a.d.len() >= k / 256 && a.s.len() >= k / 256 && o.len() >= 16 * (nb1 - nb0));
+            }
+            let mut i = 0;
+            while i < acts.len() {
+                let (a, o) = (&acts[i..], &mut outs[i..]);
+                let n = a.len().min(8);
+                match n {
+                    1 => gemv_nk::<1>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    2 => gemv_nk::<2>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    3 => gemv_nk::<3>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    4 => gemv_nk::<4>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    5 => gemv_nk::<5>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    6 => gemv_nk::<6>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    7 => gemv_nk::<7>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                    _ => gemv_nk::<8>(m, k2, k, a, nb0, nb1, o, g0, g1),
+                }
+                i += n;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,7 +1082,7 @@ mod tests {
     #[test]
     fn kernels_match_scalar() {
         let mut seed = 0x3c6e_f372_fe94_f82bu64;
-        println!("m1k AVX-512 VBMI kernel: {}", simd());
+        println!("m1k kernel: AVX-512 VBMI {}, AVX-VNNI {}, AVX2 {}", simd(), simd_vnni(), simd_avx2());
         for (k2, k, n) in [(3usize, 512usize, 256usize), (4, 768, 128), (5, 256, 384), (6, 256, 384), (3, 2304, 64), (4, 512, 5120 / 16), (6, 2304, 64), (8, 2304, 64)] {
             let (m, _, acts) = case(k2, k, n, 9, &mut seed);
             for (nb0, nb1) in [(0, n / 16), (1, n / 16 - 1)] {
@@ -928,7 +1132,7 @@ mod tests {
         let mut base = Act::default();
         prep(&x, &suh, k, &mut base);
         // LUMA_T16_MULTI=0 runs every token through gemv, which reads x1 only
-        for (nt, chk_x1, chk_x2) in [(1usize, true, false), (4, !multi(), multi()), (9, true, multi())] {
+        for (nt, chk_x1, chk_x2) in [(1usize, !simd_avx2(), simd_avx2()), (4, !multi() && !simd_avx2(), multi() || simd_avx2()), (9, !simd_avx2(), multi() || simd_avx2())] {
             let mut got = Act { x4: vec![0; k / 2], x1: vec![0; k], x2: vec![0; k / 2], d: vec![0.0; k / 256], s: vec![0; k / 256] };
             for gr in 0..k / 256 {
                 prep_group_for(&x[256 * gr..], &suh, gr, &mut got, nt);

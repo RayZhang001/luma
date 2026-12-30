@@ -300,6 +300,8 @@ pub struct GpuModel<'m> {
     exp0: Option<crate::experts::GpuExperts>,
     g1: Option<Gpu>,
     exp1: Option<crate::experts::GpuExperts>,
+    /// LUMA_GPUS: the expert GPUs past GPU1, which work as it does (`xg`)
+    more: Vec<MoreGpu>,
     /// LUMA_G1_SPLIT (one-token decode): this layer's two GPU1 type pairs run on GPU1's two streams, each sum in its own
     /// row of GPU1's slot (set by step_layer for the layer it enqueues)
     g1_split_layer: bool,
@@ -505,6 +507,44 @@ pub(crate) fn pf_chunk_adapt() -> usize {
         std::env::var("LUMA_PF_CHUNK_ADAPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
     });
     *V
+}
+
+/// LUMA_GPUS=N (read once; default 2, at most 4): GPUs the model may use where `--gpu1-gb` is set: GPU0 and N - 1 expert GPUs,
+/// each with `--gpu1-gb` of experts. Those past GPU1 have no lent tail and take no part in LUMA_TRADE.
+fn n_gpus() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("LUMA_GPUS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(2, crate::handoff::MAX_XG + 1));
+    *N
+}
+
+/// An expert GPU past GPU1: its context, store, prefill buffers and route kernels, and the exchange as it addresses it
+struct MoreGpu {
+    exp: crate::experts::GpuExperts,
+    p: Option<prefill::Gpu1Prefill>,
+    fetch: Option<(crate::gpu::Kernel, Buf)>,
+    spin: Option<crate::gpu::Kernel>,
+    dev: u64,
+    g: Gpu,
+}
+
+/// An expert GPU besides GPU0, GPU1 or one past it (`GpuModel::xg`)
+#[derive(Clone, Copy)]
+struct Xg<'a> {
+    g: &'a Gpu,
+    s: &'a crate::experts::GpuExperts,
+    p: Option<&'a prefill::Gpu1Prefill>,
+    fetch: Option<&'a (crate::gpu::Kernel, Buf)>,
+    spin: Option<crate::gpu::Kernel>,
+    dev: u64,
+}
+
+/// LUMA_G1_SPIN (default on; 0 off): an expert GPU's kernels that wait for the route (`g1_spin`, `g1_fetch`)
+#[allow(clippy::type_complexity)]
+fn route_kernels(g: &Gpu, c: &crate::model::Config) -> Result<(Option<crate::gpu::Kernel>, Option<(crate::gpu::Kernel, Buf)>)> {
+    if std::env::var("LUMA_G1_SPIN").is_ok_and(|v| v == "0") {
+        return Ok((None, None));
+    }
+    let fetch = if c.dim % 4 == 0 && c.top_k * pass::PASS_T <= 64 { Some((g.kernel("route_fetch")?, g.alloc(512 + pass::PASS_T * c.dim * 4)?)) } else { None };
+    Ok((Some(g.kernel("spin_wait")?), fetch))
 }
 
 /// GPU1's prefill batches (Gpu1Prefill::batch, slots) for chunks of up to `tmax` rows: the whole chunk of `--chunk` rows
@@ -995,7 +1035,7 @@ impl Lane {
 
 pub const KERNELS: &[&str] = &[
     "gemv_q8_0", "gemv_f16", "gemv_f32", "rmsnorm", "round_bf16", "rope", "fake_fp8", "fake_fp4", "hc_mixes", "hc_pre",
-    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "store_fp4_e4m3", "compress_pool", "router_topk", "swiglu", "add_inplace",
+    "hc_post", "sparse_attn", "sparse_attn_tile", "sparse_attn_merge", "store_bf16", "store_fp4_e4m3", "compress_pool", "router_topk", "swiglu", "add_inplace", "add_bf16_inplace",
     "engram_gate", "scale_bf16", "gemv_fp8b32", "gemv_bf16", "fake_fp8_copy", "gemv_q2_0", "gemv_ptq1_0", "gemv_q3_k", "combine_experts", "spin_wait", "rope_pos", "compress_pairs", "gather_f16", "swiglu_rows_f16", "scatter_add", "engram_gate_t", "engram_gate_t_f16", "dequant_f16", "to_f16", "qwp_f16_f32", "ring_scatter", "pack_f16", "gemv_q8r", "gemv_q8r4", "hc_dots", "hc_finish", "hc_finish_w", "gemv_q8g", "hc_pre_mb", "hc_post_mb", "to_bf16", "gemv_q8r_sk", "gemv_f16_sk", "gemv_bf16_sk", "gemv_f32_sk", "hc_part", "hc_reduce", "gemv_q6p", "gemv_q6p_sk", "gemv_q6g", "dequant_i8_rows", "gather_q8", "swiglu_q8", "scatter_add_q8", "quant_rows_i8", "dequant_q6p_i8_rows", "scale_i32_rows", "dequant_i8_ptq1_rows", "dequant_i8_q2_rows", "dequant_i8_q3k_rows", "dequant_q6p_f16",
     "mxfp4_codes_f32", "indexer_score_i8", "publish_pred", "dequant_f16_x8", "hc_dots_t", "hc_dots_t12m12", "dequant_q2_0_x8", "dequant_ptq1_0_x8",
     "dequant_i8_iq_rows", "hc_bcast", "embed_gather", "embed_gather_hb", "prefill_tables", "engram_gather", "hc_post_pre_mb", "kv_finish", "rope_fp8", "l2_prefetch", "l2_prefetch_ld", "gemv_q6p1", "gemv_q6p_sk1", "gemv_f16_1",
@@ -1505,6 +1545,7 @@ impl<'m> GpuModel<'m> {
             exp0: None,
             g1: None,
             exp1: None,
+            more: vec![],
             g1_split_layer: false,
             g1_spin: None,
             g1_fetch: None,
@@ -1657,14 +1698,19 @@ impl<'m> GpuModel<'m> {
         } else {
             (pl.gpu0_gb * 1e9) as usize
         };
-        let mut g1_probe: Option<Gpu> = None;
-        let gpu1_bytes = if pl.gpu1_gb < 0.0 {
+        // GPU1 and the expert GPUs past it: contexts, kept across the placement so each one's module is only loaded once
+        let mut xgs: std::collections::VecDeque<Gpu> = Default::default();
+        if pl.gpu1_gb != 0.0 {
+            for i in 1..n_gpus() {
+                xgs.push_back(Gpu::new(ordinal + i as i32)?);
+            }
+        }
+        let xg_budget = |g1: &Gpu| -> Result<usize> {
+            if pl.gpu1_gb >= 0.0 {
+                return Ok((pl.gpu1_gb * 1e9) as usize);
+            }
             // GPU1 holds nothing else: its free memory minus headroom and the kernels' scratch.
-            // Keep g1 alive across expert placement so GPU1's context & PTX module are only loaded once.
-            let g1 = Gpu::new(ordinal + 1)?;
             let (free, _) = g1.mem_info()?;
-            gm.g.bind();
-            g1_probe = Some(g1);
             // leave room for GPU1's prefill buffers (x16, out, rows/wrow at tmax; scratch at sub; double-buffered w16)
             let g1_chunk = pl.prefill_chunk.max(pf_chunk_adapt());
             let pre1 = if pl.prefill_chunk > 0 {
@@ -1676,12 +1722,13 @@ impl<'m> GpuModel<'m> {
             };
             let budget = free.saturating_sub((-pl.gpu1_gb * 1e9) as usize + pre1);
             if vlog.on {
-                eprintln!("vram: GPU1 expert budget {:.1} MB (free {:.3} GB, prefill {:.1} MB, reserve {:.3} GB)", budget as f64 / 1e6, free as f64 / 1e9, pre1 as f64 / 1e6, -pl.gpu1_gb);
+                eprintln!("vram: GPU{} expert budget {:.1} MB (free {:.3} GB, prefill {:.1} MB, reserve {:.3} GB)", g1.ordinal, budget as f64 / 1e6, free as f64 / 1e9, pre1 as f64 / 1e6, -pl.gpu1_gb);
             }
-            budget
-        } else {
-            (pl.gpu1_gb * 1e9) as usize
+            Ok(budget)
         };
+        let xg_bytes: Vec<usize> = xgs.iter().map(xg_budget).collect::<Result<_>>()?;
+        gm.g.bind();
+        let gpu1_bytes: usize = xg_bytes.iter().sum();
         let rank: Option<Vec<(usize, usize)>> = match &pl.rank {
             None => None,
             Some(p) => {
@@ -1736,6 +1783,9 @@ impl<'m> GpuModel<'m> {
         let g1_lend_mode = std::env::var("LUMA_G1_LEND").ok().filter(|v| !v.is_empty() && v != "0");
         if gpu0_bytes > 0 || gpu1_bytes > 0 {
             let (mut a, b) = crate::experts::place(m, rank.as_deref(), gpu0_bytes, gpu1_bytes);
+            // (one expert GPU: all of `b`, in its order)
+            let mut dealt: std::collections::VecDeque<Vec<(usize, usize)>> = if xg_bytes.len() > 1 { crate::experts::deal(m, &b, &xg_bytes).into() } else { [b].into() };
+            let b = dealt.pop_front().unwrap_or_default();
             // LUMA_GPU0_EXPERTS=N: at most the first N placed GPU0 experts (A/B runs at a fixed placement)
             if let Some(n) = std::env::var("LUMA_GPU0_EXPERTS").ok().and_then(|v| v.parse::<usize>().ok()) {
                 a.truncate(n);
@@ -1753,19 +1803,14 @@ impl<'m> GpuModel<'m> {
                 })?);
             }
             if !b.is_empty() {
-                let g1 = match g1_probe.take() {
-                    Some(g1) => {
-                        g1.bind();
-                        g1
-                    }
-                    None => Gpu::new(ordinal + 1)?,
-                };
+                let g1 = xgs.pop_front().expect("GPU1 of a placement with its experts");
+                g1.bind();
                 gm.exp1 = Some(crate::experts::GpuExperts::new(&g1, m, &b)?);
                 if pl.prefill_chunk > 0 {
                     let g1_tmax = pl.prefill_chunk.max(pf_chunk_adapt());
                     let g1_batch = g1_batch_rows(g1_tmax, pl.prefill_chunk, gm.pb.as_ref().unwrap().sub);
                     let has_any_ffn_abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
-                    let new = || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl, None);
+                    let new = || prefill::Gpu1Prefill::new(&gm.g, &g1, m, g1_batch, g1_tmax, gm.pb.as_ref().unwrap().sub, has_any_ffn_abl, None, None);
                     gm.g1p = Some(if g1_lend_mode.is_some() && pl.slots <= 1 && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0") && pl.arena_gb > 0.0 {
                         // the slab is exactly the buffers' size, so the tail it lends to holds the same experts at every start
                         let slab = g1.alloc(prefill::extent(&g1, new)?.next_multiple_of(2 << 20))?;
@@ -1779,15 +1824,24 @@ impl<'m> GpuModel<'m> {
                 // LUMA_G1_SPIN (default on; 0 off): GPU1 waits for the route in a kernel that spins on it and brings over
                 // the picks and the experts' input (route_fetch; a layer in two streams: spin_wait) instead of
                 // cuStreamWaitValue32, whose polling of host memory starts GPU1's experts a few us later
-                if !std::env::var("LUMA_G1_SPIN").is_ok_and(|v| v == "0") {
-                    gm.g1_spin = Some(g1.kernel("spin_wait")?);
-                    if c.dim % 4 == 0 && c.top_k * pass::PASS_T <= 64 {
-                        gm.g1_fetch = Some((g1.kernel("route_fetch")?, g1.alloc(512 + pass::PASS_T * c.dim * 4)?));
-                    }
-                }
+                (gm.g1_spin, gm.g1_fetch) = route_kernels(&g1, c)?;
                 gm.g1 = Some(g1);
+                // the expert GPUs past it (LUMA_GPUS): the same, but for the lent tail
+                for (g, ex) in xgs.drain(..).zip(dealt.iter().filter(|x| !x.is_empty())) {
+                    g.bind();
+                    let exp = crate::experts::GpuExperts::new(&g, m, ex)?;
+                    let p = if pl.prefill_chunk > 0 {
+                        let (tmax, sub) = (pl.prefill_chunk.max(pf_chunk_adapt()), gm.pb.as_ref().unwrap().sub);
+                        let abl = gm.ablate.iter().any(|s| s[ABL_FFN].is_some());
+                        Some(prefill::Gpu1Prefill::new(&gm.g, &g, m, g1_batch_rows(tmax, pl.prefill_chunk, sub), tmax, sub, abl, None, gm.g1p.as_ref())?)
+                    } else {
+                        None
+                    };
+                    let (spin, fetch) = route_kernels(&g, c)?;
+                    gm.more.push(MoreGpu { exp, p, fetch, spin, dev: 0, g });
+                }
             }
-            drop(g1_probe);
+            drop(xgs);
             gm.g.bind();
             // placement fnv: one hash of GPU0's (layer, expert) set, so A/B runs can check they compared the
             // same placement (after Strata's DS4_PLACE_HASH)
@@ -1799,6 +1853,12 @@ impl<'m> GpuModel<'m> {
                 ps1.sort_unstable();
                 ph = (ph ^ 0x51a7_0001u64).wrapping_mul(0x100000001b3);
                 ph = ps1.iter().fold(ph, |h, &(l, e)| (h ^ (l * 1024 + e) as u64).wrapping_mul(0x100000001b3));
+            }
+            for (i, x) in gm.more.iter().enumerate() {
+                let mut ps: Vec<(usize, usize)> = (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).filter(|&(l, e)| x.exp.has(l, e)).collect();
+                ps.sort_unstable();
+                ph = ps.iter().fold((ph ^ (0x51a7_0002u64 + i as u64)).wrapping_mul(0x100000001b3), |h, &(l, e)| (h ^ (l * 1024 + e) as u64).wrapping_mul(0x100000001b3));
+                eprintln!("experts resident: GPU{} {} ({:.1} GB)", i + 2, ps.len(), x.exp.bytes as f64 / 1e9);
             }
             eprintln!("experts resident: GPU0 {} ({:.1} GB), GPU1 {} ({:.1} GB); placement fnv {ph:016x}", a.len(), gm.exp0.as_ref().map_or(0, |x| x.bytes) as f64 / 1e9, b.len(), gm.exp1.as_ref().map_or(0, |x| x.bytes) as f64 / 1e9);
             gm.placement_fnv = ph;
@@ -1819,9 +1879,9 @@ impl<'m> GpuModel<'m> {
             // the CPU worker owns the pool from here on
             gm.cpu_moe = None;
             // one exchange per server decode slot
-            let xchs: Vec<std::sync::Arc<crate::handoff::Xch>> = (0..pl.slots.max(1)).map(|_| crate::handoff::Xch::new(c.dim).map(std::sync::Arc::new)).collect::<Result<_>>()?;
+            let xchs: Vec<std::sync::Arc<crate::handoff::Xch>> = (0..pl.slots.max(1)).map(|_| crate::handoff::Xch::new(c.dim, gm.n_xg()).map(std::sync::Arc::new)).collect::<Result<_>>()?;
             let xch = xchs[0].clone();
-            let on_cpu = std::sync::Arc::new(crate::handoff::OnCpu::new(c.n_layers, c.n_experts, |l, e| !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.exp1.as_ref().is_some_and(|s| s.has(l, e))));
+            let on_cpu = std::sync::Arc::new(crate::handoff::OnCpu::new(c.n_layers, c.n_experts, |l, e| !gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) && !gm.xg_has(l, e)));
             let trades = if pl.slots <= 1 { trade::trades() } else { 0 };
             let ms: &'static Model = unsafe { std::mem::transmute::<&Model, &'static Model>(m) };
             let mut fcache: Option<&'static crate::fcache::FileCache> = None;
@@ -1881,7 +1941,7 @@ impl<'m> GpuModel<'m> {
                 crate::handoff::LANE_ARENA_DEV.store(dev, std::sync::atomic::Ordering::Relaxed);
                 gm.gpu_lane = Some(gm.g.alloc(lane_scratch_bytes(c.dim))?);
                 if gm.exp0.is_some() {
-                    let atab: Vec<u64> = (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).flat_map(|x| trade::lane_entry(m, a, dev, gm.exp1.as_ref().is_some_and(|s1| s1.has(x.0, x.1)), x)).collect();
+                    let atab: Vec<u64> = (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).flat_map(|x| trade::lane_entry(m, a, dev, gm.xg_has(x.0, x.1), x)).collect();
                     let btab: [u32; 8] = std::array::from_fn(|i| table[i] as u32);
                     gm.lane_tab = Some((gm.g.upload(&atab)?, gm.g.upload(&btab)?));
                     lane_host = Some((atab, gm.lane_tab.as_ref().map_or(0, |t| t.0.ptr), dev));
@@ -2037,7 +2097,7 @@ impl<'m> GpuModel<'m> {
                         if let Some(full) = gm.g1p.as_ref().filter(|_| keep_max > 0 && !std::env::var("LUMA_G1_KEEP").is_ok_and(|v| v == "0")) {
                             let end = g1_slab.ptr + g1_slab.bytes as u64;
                             for rows in [512, 1024, 2048].into_iter().filter(|&n| n < 2 * keep_max && n <= full.batch) {
-                                let new = || prefill::Gpu1Prefill::new(&gm.g, g1, m, (rows, 1), rows, rows, gm.ablate.iter().any(|s| s[ABL_FFN].is_some()), Some(full));
+                                let new = || prefill::Gpu1Prefill::new(&gm.g, g1, m, (rows, 1), rows, rows, gm.ablate.iter().any(|s| s[ABL_FFN].is_some()), Some(full), None);
                                 let need = prefill::extent(g1, new)?;
                                 let at = (end - need as u64) & !4095;
                                 short.push((Some(g1.with_carve(at, (end - at) as usize, new)?), at));
@@ -2064,6 +2124,9 @@ impl<'m> GpuModel<'m> {
             gm.worker = Some(crate::handoff::CpuWorker::spawn(ms, xchs.clone(), on_cpu, lent, gm.pass_picks.clone(), c.top_k, arena, fcache));
             let d0 = xch.buf.dev_ptr(&gm.g)?;
             let d1 = match gm.g1.as_ref() { Some(g1) => xch.buf.dev_ptr(g1)?, None => 0 };
+            for x in &mut gm.more {
+                x.dev = xch.buf.dev_ptr(&x.g)?;
+            }
             for (ln, x) in gm.lanes.iter_mut().skip(1).zip(&xchs[1..]) {
                 let ln = ln.as_mut().expect("slot state");
                 (ln.xch_dev, ln.xch) = ((x.buf.dev_ptr(&gm.g)?, 0), Some(x.clone()));
@@ -2076,7 +2139,7 @@ impl<'m> GpuModel<'m> {
             let mut b = vec![0f32; c.n_layers * c.n_experts];
             for l in 0..c.n_layers {
                 for e in 0..c.n_experts {
-                    if gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) || gm.exp1.as_ref().is_some_and(|s| s.has(l, e)) {
+                    if gm.exp0.as_ref().is_some_and(|s| s.has(l, e)) || gm.xg_has(l, e) {
                         b[l * c.n_experts + e] = x;
                     }
                 }
@@ -2106,6 +2169,7 @@ impl<'m> GpuModel<'m> {
                 eprintln!("warning: LUMA_LOOKAHEAD_P not loaded: the decode lookahead runs with one slot and LUMA_LOOKAHEAD on (--slots {})", pl.slots);
             }
         }
+        anyhow::ensure!(gm.more.is_empty() || gm.worker.is_some(), "LUMA_GPUS above 2 needs the CPU expert worker (GGUF model, no LUMA_SYNC_MOE)");
         anyhow::ensure!(pl.slots <= 1 || gm.worker.is_some(), "--slots above 1 needs the CPU expert worker (GGUF model, no LUMA_SYNC_MOE)");
         // prefill's helper threads made now, not inside the first prompt's time to first token (made
         // lazily, the 137 threads added 1-5 s to the first turn on the loaded box)
@@ -2135,7 +2199,7 @@ impl<'m> GpuModel<'m> {
         for l in 0..c.n_layers {
             for e in 0..c.n_experts {
                 if !self.exp0.as_ref().is_some_and(|s| s.has(l, e))
-                    && !self.exp1.as_ref().is_some_and(|s| s.has(l, e))
+                    && !self.xg_has(l, e)
                     && arena.get(l, e).is_none()
                 {
                     return true;
@@ -2143,6 +2207,29 @@ impl<'m> GpuModel<'m> {
             }
         }
         false
+    }
+
+    /// the expert GPUs besides GPU0
+    fn n_xg(&self) -> usize {
+        self.exp1.is_some() as usize + self.more.len()
+    }
+
+    /// Expert GPU `i` (0: GPU1)
+    fn xg(&self, i: usize) -> Xg<'_> {
+        if i == 0 {
+            Xg { g: self.g1.as_ref().unwrap(), s: self.exp1.as_ref().unwrap(), p: self.g1p.as_ref(), fetch: self.g1_fetch.as_ref(), spin: self.g1_spin, dev: self.xch_dev.1 }
+        } else {
+            let x = &self.more[i - 1];
+            Xg { g: &x.g, s: &x.exp, p: x.p.as_ref(), fetch: x.fetch.as_ref(), spin: x.spin, dev: x.dev }
+        }
+    }
+
+    /// expert e of layer l is in the store of a GPU besides GPU0; `_live`: or in its lent tail, switched on
+    fn xg_has(&self, l: usize, e: usize) -> bool {
+        self.exp1.iter().chain(self.more.iter().map(|x| &x.exp)).any(|s| s.has(l, e))
+    }
+    fn xg_live(&self, l: usize, e: usize) -> bool {
+        self.exp1.iter().chain(self.more.iter().map(|x| &x.exp)).any(|s| s.has_live(l, e))
     }
 
     /// LUMA_LEND_ADAPT's recent pick counts (prefill adds its tokens per expert)
@@ -2836,13 +2923,19 @@ impl<'m> GpuModel<'m> {
         }
     }
 
-    /// GPU1's part of layer `li` (`t` tokens): wait for GPU0's picks, run the resident ones, hand the sum back.
-    fn enqueue_gpu1_layer(&self, li: usize, t: usize) -> Result<()> {
-        let (Some(g1), Some(s1), Some(xch)) = (self.g1.as_ref(), self.exp1.as_ref(), self.xch.as_deref()) else { return Ok(()) };
+    /// The expert GPUs' part of layer `li` (`t` tokens), each on its own
+    fn enqueue_xg_layer(&self, li: usize, t: usize) -> Result<()> {
+        (0..self.n_xg()).try_for_each(|i| self.enqueue_xg(i, li, t))
+    }
+
+    /// Expert GPU `i`'s part of layer `li` (`t` tokens): wait for GPU0's picks, run the resident ones, hand the sum back.
+    fn enqueue_xg(&self, i: usize, li: usize, t: usize) -> Result<()> {
+        let Some(xch) = self.xch.as_deref() else { return Ok(()) };
+        let Xg { g: g1, s: s1, fetch, spin, dev: d1, .. } = self.xg(i);
+        let flag = d1 + crate::handoff::xg_flag(i) as u64;
         let c = &self.m.cfg;
-        let d1 = self.xch_dev.1;
         let seq = self.seq_base + li as u32 + 1;
-        let spin = self.g1_spin.filter(|_| t == 1);
+        let spin = spin.filter(|_| t == 1);
         let route = d1 + crate::handoff::ROUTE as u64;
         let wait_route = |g1: &Gpu| -> Result<()> {
             match spin {
@@ -2852,16 +2945,16 @@ impl<'m> GpuModel<'m> {
         };
         use crate::handoff::{SEL, WTS, X};
         // (a layer in two streams reads the exchange itself)
-        let fetch = self.g1_fetch.as_ref().filter(|_| t <= pass::PASS_T && !(t == 1 && self.g1_split_layer));
+        let fetch = fetch.filter(|_| t <= pass::PASS_T && !(t == 1 && self.g1_split_layer));
         match fetch {
             Some((k, b)) => g1.launch(*k, (t as u32, 1, 1), 640, 0, &[Arg::P(d1), Arg::I(seq as i32), Arg::I(X as i32), Arg::I((c.dim / 4) as i32), Arg::I((t * c.top_k) as i32), Arg::P(b.ptr)])?,
             None => wait_route(g1)?,
         }
-        let ev = |k: usize| if self.ev1.is_empty() { Ok(()) } else { g1.record(self.ev1[li * 2 + k], false) };
+        let ev = |k: usize| if self.ev1.is_empty() || i > 0 { Ok(()) } else { g1.record(self.ev1[li * 2 + k], false) };
         ev(0)?;
         // picks, weights and x from route_fetch's one read of them, or where GPU0 published them, and the sum written where
         // GPU0 reads it (mapped host memory): no copies around the experts (an htod + dtoh cost ~16 us per layer)
-        let out = d1 + xch.y_gpu1_off() as u64;
+        let out = d1 + xch.y_xg_off(i) as u64;
         let (sel, wts, xin) = match fetch {
             Some((_, b)) => (b.ptr, b.ptr + 256, b.ptr + 512),
             None => (d1 + SEL as u64, d1 + WTS as u64, d1 + X as u64),
@@ -2871,7 +2964,7 @@ impl<'m> GpuModel<'m> {
             // and flag) into row 1; GPU0 waits for both flags and adds the rows (combine_*_s)
             s1.run_pair(g1, li, false, sel, wts, c.top_k, xin, out)?;
             ev(1)?;
-            g1.write_value(d1 + crate::handoff::GPU1 as u64, seq)?;
+            g1.write_value(flag, seq)?;
             g1.set_aux(true);
             let r = (|| {
                 wait_route(g1)?;
@@ -2887,7 +2980,7 @@ impl<'m> GpuModel<'m> {
             s1.run_device_fast(g1, li, sel, wts, c.top_k, t, xin, out)?;
         }
         ev(1)?;
-        g1.write_value(d1 + crate::handoff::GPU1 as u64, seq)
+        g1.write_value(flag, seq)
     }
 
     /// Router, shared expert and GPU0's resident experts here; CPU and GPU1 through the exchange; no host sync.
@@ -3113,8 +3206,8 @@ impl<'m> GpuModel<'m> {
             self.ds_ahead(1)?;
         }
         self.ev(li, 4)?;
-        let use1 = self.exp1.is_some();
-        let split1 = use1 && self.g1_split_layer;
+        let use1 = self.n_xg();
+        let split1 = use1 > 0 && self.g1_split_layer;
         // LUMA_WAIT_EARLY (default on; 0 off): the waits the CPU's flag nearly always follows go first (each stream
         // wait costs the front end a few us even when satisfied): the decode FFN half's hc mixes (aux stream), then
         // GPU1's flags, the CPU's last. Stream order only: the same bits.
@@ -3129,9 +3222,7 @@ impl<'m> GpuModel<'m> {
         }
         if *WAIT_EARLY {
             self.hc_join()?;
-            if use1 {
-                self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
-            }
+            self.xg_wait(seq)?;
             if split1 {
                 self.flag_wait(d0 + crate::handoff::GPU1B as u64, seq)?;
             }
@@ -3139,9 +3230,7 @@ impl<'m> GpuModel<'m> {
         self.flag_wait(d0 + crate::handoff::CPU as u64, seq)?;
         self.ev(li, 5)?;
         if !*WAIT_EARLY {
-            if use1 {
-                self.flag_wait(d0 + crate::handoff::GPU1 as u64, seq)?;
-            }
+            self.xg_wait(seq)?;
             if split1 {
                 self.flag_wait(d0 + crate::handoff::GPU1B as u64, seq)?;
             }
@@ -3243,6 +3332,11 @@ impl<'m> GpuModel<'m> {
         }
     }
 
+    /// GPU0's stream waits for the expert GPUs' sums of the layer with sequence number `seq`
+    fn xg_wait(&self, seq: u32) -> Result<()> {
+        (0..self.n_xg()).try_for_each(|i| self.flag_wait(self.xch_dev.0 + crate::handoff::xg_flag(i) as u64, seq))
+    }
+
     /// LUMA_EVPROF: record stage `k` of layer `li` on GPU0's stream
     fn ev(&self, li: usize, k: usize) -> Result<()> {
         if self.ev0.is_empty() { Ok(()) } else { self.g.record(self.ev0[li * EV_N + k], false) }
@@ -3315,7 +3409,8 @@ impl<'m> GpuModel<'m> {
         let count = |s: &Option<crate::experts::GpuExperts>| {
             s.as_ref().map_or(0, |s| (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).filter(|&(l, e)| s.has(l, e)).count())
         };
-        let (g0, g1, a) = (count(&self.exp0), count(&self.exp1), self.arena.map_or(0, |a| a.count()));
+        let g1 = (0..c.n_layers).flat_map(|l| (0..c.n_experts).map(move |e| (l, e))).filter(|&(l, e)| self.xg_has(l, e)).count();
+        let (g0, a) = (count(&self.exp0), self.arena.map_or(0, |a| a.count()));
         ([g0, g1, a, (c.n_layers * c.n_experts).saturating_sub(g0 + g1 + a)], self.arena.map_or(0, |a| a.bytes))
     }
 
@@ -3662,7 +3757,8 @@ impl<'m> GpuModel<'m> {
 
     /// The two layer tails of decode run over clusters of eight blocks a token (`ablate_tail_cl`, `combine_tail_cl`)
     fn tail_cl(&self) -> bool {
-        self.m.cfg.dim <= 5120 && self.g.arch >= 90
+        // (the kernel that waits by itself knows GPU1's flag only)
+        self.m.cfg.dim <= 5120 && self.g.arch >= 90 && self.more.is_empty()
     }
 
     /// the aux stream waits for the main stream's work so far
@@ -4780,11 +4876,11 @@ impl<'m> GpuModel<'m> {
         // LUMA_G1_SPLIT (default on; 0 off): with the fused combines, a dual-K GPU1 layer's two type pairs run on GPU1's
         // two streams at once instead of one after the other (skipped when GPU1 fuses both pairs in one pass via LUMA_DUAL_K_FUSE)
         static G1_SPLIT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_G1_SPLIT").is_ok_and(|v| v == "0"));
-        self.g1_split_layer = *G1_SPLIT && fuse_hc && !self.defer && self.exp1.as_ref().is_some_and(|s| s.is_dual(li) && !s.can_dual_fuse(li, c.top_k));
+        self.g1_split_layer = *G1_SPLIT && self.more.is_empty() && fuse_hc && !self.defer && self.exp1.as_ref().is_some_and(|s| s.is_dual(li) && !s.can_dual_fuse(li, c.top_k));
         // GPU1's layer enqueued here, not all 40 before layer 0's first launch (that cost GPU0 ~0.4 ms
         // per token of idle start); the host stays far ahead of both GPUs
         if self.worker.is_some() && !self.skip_experts {
-            self.enqueue_gpu1_layer(li, 1)?;
+            self.enqueue_xg_layer(li, 1)?;
             self.g.bind();
         }
         static COMBINE_NORM: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_COMBINE_NORM").is_ok_and(|v| v == "0"));
@@ -5501,8 +5597,8 @@ impl GpuModel<'_> {
     /// fingerprint.
     pub fn device_identity(&self) -> Result<String> {
         let mut s = self.g.identity()?;
-        if let Some(g1) = &self.g1 {
-            s += &format!(" + {}", g1.identity()?);
+        for g in self.g1.iter().chain(self.more.iter().map(|x| &x.g)) {
+            s += &format!(" + {}", g.identity()?);
         }
         Ok(s)
     }
@@ -5696,7 +5792,7 @@ impl GpuModel<'_> {
                 let (l, e) = (i / c.n_experts, i % c.n_experts);
                 if has(&self.exp0, l, e) {
                     0
-                } else if has(&self.exp1, l, e) {
+                } else if self.xg_has(l, e) {
                     1
                 } else if self.arena.is_some_and(|a| a.get(l, e).is_some()) {
                     3

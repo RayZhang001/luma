@@ -1997,6 +1997,23 @@ pub fn place(m: &Model, rank: Option<&[(usize, usize)]>, cap0: usize, cap1: usiz
     (a, b)
 }
 
+/// `placed` (hottest first) dealt to GPUs of `caps` bytes: each expert to the one with the fewest of its layer, then the most
+/// room, so a layer's picks are computed side by side. What fits none is left out (the CPU's).
+pub fn deal(m: &Model, placed: &[(usize, usize)], caps: &[usize]) -> Vec<Vec<(usize, usize)>> {
+    let mut out = vec![vec![]; caps.len()];
+    let mut used = vec![0usize; caps.len()];
+    let mut of_layer = vec![vec![0usize; caps.len()]; m.cfg.n_layers];
+    for &(l, e) in placed {
+        let x = &m.layers[l].experts[e];
+        let s = x.gate.bytes().len() + x.up.bytes().len() + x.down.bytes().len();
+        let Some(g) = (0..caps.len()).filter(|&g| used[g] + s <= caps[g]).min_by_key(|&g| (of_layer[l][g], usize::MAX - (caps[g] - used[g]))) else { continue };
+        used[g] += s;
+        of_layer[l][g] += 1;
+        out[g].push((l, e));
+    }
+    out
+}
+
 /// Ask the kernel to read these file-mapped byte ranges into the page cache now (MADV_WILLNEED readahead), off the
 /// caller's thread: callers about to touch cold experts in the GGUF mapping get deep-queue NVMe reads that overlap
 /// other work instead of serial page faults.

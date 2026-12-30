@@ -17,6 +17,23 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.6 - 2026-12-30
+
+DeepSeek V4.1 Flash shares its dense half over two to four equal GPUs, which makes decode and long prompts faster there, and EXL3 experts
+are faster on Intel CPUs with AVX-VNNI.
+
+- **Decode on all GPUs** (`LUMA_SPLIT=1`, experimental, off by default): attention heads, shared expert and output head are cut over the GPUs
+  `LUMA_GPUS` names, for single steps and drafted passes. Before, the first GPU did all of it while the others waited. For equal GPUs and an
+  EXL3 dense half; it takes about 2.3 GB of experts' memory on each GPU after the first.
+- **Long prompts on all GPUs** (`LUMA_PF_ROWS=1` with `LUMA_SPLIT`, experimental, off by default): from 8,192 tokens on, every GPU reads a
+  share of each chunk's rows. Its buffers are lent to experts between prompts.
+- Both change the last bits of the outputs. Without them outputs are the same bits as in 1.9.5. Tested on two to four RTX 3090 (long prompts on
+  three and four), not on other GPUs.
+- This release has run on RTX 3090s only so far, not on an RTX 50. If something is wrong there, please open an issue and go back to 1.9.5.
+- **Faster AVX2 + AVX-VNNI kernel for EXL3 experts,** by [@RayZhang001](https://github.com/RayZhang001)
+  ([#2](https://github.com/joaosump/luma/pull/2)), with the same bits.
+- `LUMA_SPLIT_CHECK=1` compares the GPUs' streams and caches after each pass; `LUMA_PROF=cards` shows what each GPU's time went into in prompts.
+
 ## v1.9.5 - 2026-12-30
 
 DeepSeek V4.1 Flash runs on up to four GPUs, its draft model on every supported GPU, and EXL3 experts are fast on CPUs without AVX-512.

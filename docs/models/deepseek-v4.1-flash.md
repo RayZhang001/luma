@@ -143,7 +143,9 @@ LUMA_DENSE_EXL3=/models/exl3-dense \
   the first GPU.
 - Three or four GPUs (experimental): `LUMA_GPUS=3` or `4` beside `--gpu1-gb`. Every GPU after the first holds that much and every
   layer's experts are dealt over them, so all compute at once; the arena shrinks by what they hold. Keep `LUMA_PLACE_ORDER` at its default. The
-  first GPU still computes the whole dense half, so put the fastest one there.
+  first GPU computes the whole dense half, so put the fastest one there.
+- Equal GPUs (experimental): `LUMA_SPLIT=1` shares the dense half over all of them, for faster decode, and with it `LUMA_PF_ROWS=1` has them read
+  long prompts together. Both need an EXL3 dense half (`LUMA_DENSE_EXL3`); the [settings](../settings.md) list what else.
 - `--chunk` is the prefill chunk in tokens (default 4,096); the prefill buffers grow with it.
 - The server answers `503` while it loads; `/health` returns `200` once the model is in.
 - Thinking is on by default: `"reasoning_effort"` selects the effort, `"none"` (or Anthropic's

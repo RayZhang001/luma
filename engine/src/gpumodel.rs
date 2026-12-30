@@ -1672,10 +1672,7 @@ impl<'m> GpuModel<'m> {
                 eprintln!("drafts: off, one token at a time ({why})");
             }
             if let Some(dir) = std::env::var_os("LUMA_DSPARK").filter(|d| !d.is_empty() && gm.pass.is_some()) {
-                gm.ds = dspark::Dspark::load(&gm.g, c, std::path::Path::new(&dir), |t, x| gm.m.embed.dequant(t, x))?;
-                if gm.ds.is_none() {
-                    eprintln!("LUMA_DSPARK: off, GPU {} has no FP4 tensor cores", gm.g.name);
-                }
+                gm.ds = Some(dspark::Dspark::load(&gm.g, c, std::path::Path::new(&dir), |t, x| gm.m.embed.dequant(t, x))?);
             }
             vlog.stage(&gm.g, "several-token passes", &[])?;
         }

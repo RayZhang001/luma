@@ -122,7 +122,7 @@ original FP4, range-fetched from Unsloth's UD-Q4_K_XL, the rest T16) run on the 
 
 `LUMA_DSPARK` names a directory with `config.json` and `drafter.safetensors`, written by
 [`quant/dspark_pack.py`](../quant/README.md#deepseeks-draft-model) from the checkpoint's `mtp.*` tensors and output head.
-Every matrix has a power-of-two scale per 32 inputs, chosen for the least squared error:
+Every GPU reads the same files. Every matrix has a power-of-two scale per 32 inputs, chosen for the least squared error:
 
 - **MXFP4** (`NAME.q`, `NAME.s`; everything but the routed experts): E2M1 nibbles, the first value low, and UE8M0 scale
   bytes.

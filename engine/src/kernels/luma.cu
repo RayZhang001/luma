@@ -6729,3 +6729,4 @@ luma_sum_exp_stage2(const double *__restrict__ part_sum, int nblocks, double *__
 #include "qwen_moe_i8.cuh"  // qwen4exp batched prefill: routed experts on int8 tensor cores
 #include "qwen_m1g.cuh"  // [qwen4-35b] batched prefill: routed EXL3 experts as grouped tensor-core products
 #include "qwen_dflash2.cuh"  // [qwen35b-dflash2] the DFlash2 drafter
+#include "dspark_int4.cuh"  // DeepSeek's draft model (gpumodel/dspark.rs) on GPUs without sm120a.cu's FP4 tensor cores

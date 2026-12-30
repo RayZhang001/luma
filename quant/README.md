@@ -56,3 +56,6 @@ the same kind of work; on another kind, count again.
 ```bash
 python quant/dspark_pack.py /path/to/DeepSeek-V4.1-Flash drafter --tokens tokens.txt --counts counts.json --experts 32,20,12
 ```
+
+`dspark_golden.py` computes the pack's guesses in numpy, for the GPU test that compares them
+([fixtures](../docs/development.md#fixtures-and-model-data)).

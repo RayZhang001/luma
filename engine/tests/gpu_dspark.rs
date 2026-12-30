@@ -1,6 +1,7 @@
 #![cfg(feature = "cuda")]
-//! LUMA_DSPARK's kernels (sm120a.cu) against the same arithmetic on the CPU, on random weights: the products of MXFP4 and 2-bit
-//! matrices with activations cut into two MXFP4 columns, the attention over the ring, the router and the picks.
+//! LUMA_DSPARK's kernels (sm120a.cu's, or dspark_int4.cuh's on a GPU that is not compute capability 12.0) against the same
+//! arithmetic on the CPU, on random weights: the products of MXFP4 and 2-bit matrices with activations cut into two columns
+//! (MXFP4, or the digits of integers), the attention over the ring, the router and the picks.
 use luma::gpu::*;
 
 struct Rng(u64);
@@ -60,13 +61,46 @@ fn near(a: &[f32], b: &[f32], tol: f32, what: &str) {
     assert!((d / n).sqrt() < tol as f64, "{what}: relative error {}", (d / n).sqrt());
 }
 
-fn gpu<const N: usize>(names: [&str; N]) -> Option<(Gpu, [Kernel; N])> {
-    let g = Gpu::new(0).unwrap();
-    let k: Option<Vec<Kernel>> = names.iter().map(|n| g.kernel_120a(n).unwrap()).collect();
-    if k.is_none() {
-        eprintln!("GPU 0 is not compute capability 12.0: skipped");
+struct Dev {
+    g: Gpu,
+    fp4: bool,
+}
+
+impl std::ops::Deref for Dev {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        &self.g
     }
-    Some((g, k?.try_into().ok()?))
+}
+
+impl Dev {
+    fn new() -> Dev {
+        let g = Gpu::new(0).unwrap();
+        let fp4 = g.kernel_120a("ds_gemv").unwrap().is_some();
+        Dev { g, fp4 }
+    }
+
+    /// LUMA_DSPARK's kernel of this name on this GPU
+    fn k(&self, name: &str) -> Kernel {
+        self.g.kernel_120a(name).unwrap().unwrap_or_else(|| self.g.kernel(name).unwrap())
+    }
+
+    /// what rows `first` .. `first + n` of activations, [2][k] each in columns at q / s, hold
+    fn held(&self, q: &Buf, s: &Buf, first: usize, n: usize, k: usize) -> Vec<Vec<f32>> {
+        let nibbles = self.download::<u8>(q.ptr + (first * k) as u64, n * k).unwrap();
+        let v = if self.fp4 {
+            mxfp4(&nibbles, &self.download::<u8>(s.ptr + (first * k / 16) as u64, n * k / 16).unwrap())
+        } else {
+            // a block's first accumulator and scale; the second column's digits count 16
+            let scales = self.download::<[u32; 2]>(s.ptr + (first * k / 16 * 8) as u64, n * k / 16).unwrap();
+            let digit = |i: usize| ((nibbles[i / 2] >> (4 * (i % 2)) & 15) as i8) << 4 >> 4;
+            for (b, x) in scales.iter().enumerate() {
+                assert_eq!(x[0] as i32, 0x4b40_0000 - 16 * (0..32).map(|i| digit(32 * b + i) as i32).sum::<i32>(), "block {b}");
+            }
+            (0..2 * n * k).map(|i| digit(i) as f32 * if i / k % 2 == 1 { 32.0 } else { 2.0 } * f32::from_bits(scales[i / 32][1])).collect()
+        };
+        v.chunks_exact(2 * k).map(|c| (0..k).map(|i| c[i] + c[k + i]).collect()).collect()
+    }
 }
 
 fn i(v: usize) -> Arg {
@@ -75,23 +109,24 @@ fn i(v: usize) -> Arg {
 
 #[test]
 fn products() {
-    let Some((g, [slices, gemv, gate_up, glu, down])) = gpu(["ds_slices", "ds_gemv", "ds_gate_up", "ds_glu", "ds_down"]) else { return };
+    let g = Dev::new();
+    let [slices, gemv, gate_up, glu, down, add] = ["ds_slices", "ds_gemv", "ds_gate_up_dedup", "ds_glu", "ds_down_dedup", "ds_down_add"].map(|n| g.k(n));
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
     let (d, inter, t, experts) = (384usize, 256usize, 3usize, 5usize);
-    for k in [gemv, gate_up, down] {
-        g.set_smem(k, 32 << 10).unwrap();
+    let serial = if g.fp4 { vec![g.k("ds_gate_up"), g.k("ds_down")] } else { vec![] };
+    if g.fp4 {
+        for &k in [gemv, gate_up, down].iter().chain(&serial) {
+            g.set_smem(k, 32 << 10).unwrap();
+        }
     }
+    let smem = |cols: usize, k: usize| if g.fp4 { (cols * (k / 8 + k / 128) * 4) as u32 } else { 0 };
     let (q, s) = (g.alloc_zeroed(1 << 20).unwrap(), g.alloc_zeroed(1 << 18).unwrap());
     // activations: what the two columns hold is close to them, and every product below is with that
     let x = r.vec(t * d);
     let xb = g.upload(&x).unwrap();
     let cut = |x: &Buf, k: usize| g.launch(slices, ((k as u32).div_ceil(256), t as u32, 1), 256, 0, &[Arg::P(x.ptr), i(k), i(k), Arg::P(q.ptr), Arg::P(s.ptr)]).unwrap();
-    let held = |first: usize, n: usize, k: usize| -> Vec<Vec<f32>> {
-        let v = mxfp4(&g.download::<u8>(q.ptr + (first * k / 2) as u64, 2 * n * k / 2).unwrap(), &g.download::<u8>(s.ptr + (first * k / 32) as u64, 2 * n * k / 32).unwrap());
-        v.chunks_exact(2 * k).map(|c| (0..k).map(|i| c[i] + c[k + i]).collect()).collect()
-    };
     cut(&xb, d);
-    let xs = held(0, t, d);
+    let xs = g.held(&q, &s, 0, t, d);
     near(&xs.concat(), &x, 0.03, "columns");
     // an MXFP4 matrix, whole and in two groups of rows with inputs of their own
     let (rows, y) = (2 * inter, g.alloc_zeroed(1 << 20).unwrap());
@@ -101,7 +136,7 @@ fn products() {
         let (wq, ws) = (r.bytes(rows * k / 2), (0..rows * k / 32).map(|_| 120 + r.n(8) as u8).collect::<Vec<_>>());
         let w = mxfp4(&wq, &ws);
         let (wq, ws) = (g.upload(&wq).unwrap(), g.upload(&ws).unwrap());
-        g.launch(gemv, (rows.div_ceil(16) as u32, 1, 1), 256, (2 * t * (k / 8 + k / 128) * 4) as u32, &[Arg::P(wq.ptr), Arg::P(ws.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(y.ptr), i(rows), i(k), i(t), i(of), i(rows + 7)]).unwrap();
+        g.launch(gemv, (rows.div_ceil(16) as u32, 1, 1), 256, smem(2 * t, k), &[Arg::P(wq.ptr), Arg::P(ws.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(y.ptr), i(rows), i(k), i(t), i(of), i(rows + 7)]).unwrap();
         for (j, x) in xs.iter().enumerate() {
             let want: Vec<f32> = (0..groups).flat_map(|h| mv(&w[h * (rows / groups) * k..(h + 1) * (rows / groups) * k], &x[h * k..(h + 1) * k])).collect();
             near(&g.download::<f32>(y.ptr + (j * (rows + 7) * 4) as u64, rows).unwrap(), &want, 1e-5, "MXFP4 product");
@@ -113,17 +148,37 @@ fn products() {
     let (gw, dw) = (two_bit(&gq, &gs), two_bit(&dq, &ds));
     let (gq, gs, dq, ds) = (g.upload(&gq).unwrap(), g.upload(&gs).unwrap(), g.upload(&dq).unwrap(), g.upload(&ds).unwrap());
     let (sel, wts, lim) = ([4i32, 0, 2, 1, 4, 3, 3, 2, 0], r.vec(9), 1.5f32);
-    let (selb, wtsb) = (g.upload(&sel).unwrap(), g.upload(&wts).unwrap());
+    // (behind them the plan: each expert picked, and which picks took it)
+    let mut plan = [&sel[..], &[0; 3], &[-1; 12], &[0; 12]].concat();
+    for (n, e) in [4, 0, 2, 1, 3].into_iter().enumerate() {
+        (plan[12 + n], plan[24 + n]) = (e, (0..9).filter(|&p| sel[p] == e).map(|p| 1 << p).sum());
+    }
+    let (selb, wtsb) = (g.upload(&plan).unwrap(), g.upload(&wts).unwrap());
     let gu = g.upload(&r.vec(t * 4 * rows)).unwrap(); // (the fourth of a token is the shared expert's, made elsewhere)
     let shared: Vec<f32> = g.download(gu.ptr, t * 4 * rows).unwrap();
-    g.launch(gate_up, (rows.div_ceil(16) as u32, t as u32, 3), 256, (2 * (d / 8 + d / 128) * 4) as u32, &[Arg::P(gq.ptr), Arg::P(gs.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(gu.ptr), i(rows), i(d)]).unwrap();
+    if let Some(&k) = serial.first() {
+        g.launch(k, (rows.div_ceil(16) as u32, t as u32, 3), 256, smem(2, d), &[Arg::P(gq.ptr), Arg::P(gs.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(gu.ptr), i(rows), i(d)]).unwrap();
+        let one: Vec<f32> = g.download(gu.ptr, t * 4 * rows).unwrap();
+        g.htod_sync(gu.ptr, &shared).unwrap();
+        g.launch(gate_up, (rows.div_ceil(16) as u32, 3 * t as u32, 1), 256, smem(2 * t, d), &[Arg::P(gq.ptr), Arg::P(gs.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(gu.ptr), i(rows), i(d), i(t)]).unwrap();
+        assert!(g.download::<f32>(gu.ptr, t * 4 * rows).unwrap() == one, "gate and up, each expert once");
+    } else {
+        g.launch(gate_up, (rows.div_ceil(16) as u32, 3 * t as u32, 1), 256, smem(2 * t, d), &[Arg::P(gq.ptr), Arg::P(gs.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(gu.ptr), i(rows), i(d), i(t)]).unwrap();
+    }
     let raw: Vec<f32> = g.download(gu.ptr, t * 4 * rows).unwrap();
     g.launch(glu, ((inter as u32).div_ceil(256), t as u32, 4), 256, 0, &[Arg::P(gu.ptr), Arg::P(wtsb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), i(inter), Arg::F(lim), i(t)]).unwrap();
-    let hs = held(0, 4 * t, inter);
+    let hs = g.held(&q, &s, 0, 4 * t, inter);
     let y0 = r.vec(t * d);
+    let part = g.alloc_zeroed(3 * t * d * 4).unwrap();
     g.htod_sync(y.ptr, &y0).unwrap();
-    g.launch(down, (d.div_ceil(16) as u32, t as u32, 1), 256, (6 * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(dq.ptr), Arg::P(ds.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(y.ptr), i(d), i(inter)]).unwrap();
-    let got: Vec<f32> = g.download(y.ptr, t * d).unwrap();
+    g.launch(down, (d.div_ceil(16) as u32, 3 * t as u32, 1), 256, smem(2 * t, inter), &[Arg::P(dq.ptr), Arg::P(ds.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(part.ptr), i(d), i(inter), i(t)]).unwrap();
+    g.launch(add, (d.div_ceil(256) as u32, t as u32, 1), 256, 0, &[Arg::P(part.ptr), Arg::P(y.ptr), i(d)]).unwrap();
+    let mut got: Vec<Vec<f32>> = vec![g.download(y.ptr, t * d).unwrap()];
+    if let Some(&k) = serial.get(1) {
+        g.htod_sync(y.ptr, &y0).unwrap();
+        g.launch(k, (d.div_ceil(16) as u32, t as u32, 1), 256, smem(6, inter), &[Arg::P(dq.ptr), Arg::P(ds.ptr), Arg::P(selb.ptr), Arg::P(q.ptr), Arg::P(s.ptr), Arg::P(y.ptr), i(d), i(inter)]).unwrap();
+        got.push(g.download(y.ptr, t * d).unwrap());
+    }
     for (j, x) in xs.iter().enumerate() {
         let mut want = y0[j * d..(j + 1) * d].to_vec();
         for p in 0..4 {
@@ -144,13 +199,14 @@ fn products() {
                 want.iter_mut().zip(mv(&dw[e * d * inter..(e + 1) * d * inter], cols)).for_each(|(w, v)| *w += v);
             }
         }
-        near(&got[j * d..(j + 1) * d], &want, 1e-5, "2-bit down");
+        got.iter().for_each(|got| near(&got[j * d..(j + 1) * d], &want, 1e-5, "2-bit down"));
     }
 }
 
 #[test]
 fn attention() {
-    let Some((g, [kv, attn])) = gpu(["ds_kv", "ds_attn"]) else { return };
+    let g = Dev::new();
+    let [kv, attn] = ["ds_kv", "ds_attn"].map(|n| g.k(n));
     const HD: usize = 512;
     const HEADS: usize = 64;
     const RING: usize = 256;
@@ -180,11 +236,10 @@ fn attention() {
         }
         let (q, sinks) = (r.vec(t * HEADS * HD), r.vec(HEADS));
         let (qb, sb) = (g.upload(&q).unwrap(), g.upload(&sinks).unwrap());
-        let (oq, os) = (g.alloc_zeroed(2 * t * HEADS * HD / 2).unwrap(), g.alloc_zeroed(2 * t * HEADS * HD / 32).unwrap());
+        let (oq, os) = (g.alloc_zeroed(2 * t * HEADS * HD / 2).unwrap(), g.alloc_zeroed(2 * t * HEADS * HD / 32 * 8).unwrap());
         g.launch(attn, (t as u32, HEADS as u32, 1), HD as u32, 0, &[Arg::P(qb.ptr), Arg::P(ring.ptr), Arg::P(sb.ptr), Arg::P(oq.ptr), Arg::P(os.ptr), i(RING), i(pos), i(base), i(t)]).unwrap();
-        let o = mxfp4(&g.download::<u8>(oq.ptr, t * HEADS * HD).unwrap(), &g.download::<u8>(os.ptr, 2 * t * HEADS * HD / 32).unwrap());
+        let o = g.held(&oq, &os, 0, t, HEADS * HD);
         for j in 0..t {
-            let cols = &o[2 * j * HEADS * HD..2 * (j + 1) * HEADS * HD];
             for h in 0..HEADS {
                 let mut q = q[(j * HEADS + h) * HD..(j * HEADS + h + 1) * HD].to_vec();
                 rope(&mut q, pos + j, 1.0);
@@ -196,8 +251,7 @@ fn attention() {
                     want.iter_mut().zip(k).for_each(|(w, k)| *w += (s - m).exp() / z * k);
                 }
                 rope(&mut want, pos + j, -1.0);
-                let got: Vec<f32> = (0..HD).map(|i| cols[h * HD + i] + cols[HEADS * HD + h * HD + i]).collect();
-                near(&got, &want, 0.04, "attention");
+                near(&o[j][h * HD..(h + 1) * HD], &want, 0.04, "attention");
             }
         }
     }
@@ -205,7 +259,8 @@ fn attention() {
 
 #[test]
 fn router_and_picks() {
-    let Some((g, [gate, route, blocks, pick, below])) = gpu(["ds_gate", "ds_route", "ds_pick_blocks", "ds_pick", "ds_below"]) else { return };
+    let g = Dev::new();
+    let [gate, plan, blocks, pick, below] = ["ds_gate", "ds_route_plan", "ds_pick_blocks", "ds_pick", "ds_below"].map(|n| g.k(n));
     let mut r = Rng(0xfeed_beef_cafe_f00d);
     let bf = |v: &[f32]| -> Vec<half::bf16> { v.iter().map(|&x| half::bf16::from_f32(x)).collect() };
     let (e, d, t, scale) = (128usize, 5120usize, 3usize, 1.5f32);
@@ -214,10 +269,21 @@ fn router_and_picks() {
     let mut slot = vec![-1i32; e];
     (0..20).for_each(|s| slot[(s * 37 + 5) % e] = 19 - s as i32);
     let (wb, xb, bb, sb) = (g.upload(&w).unwrap(), g.upload(&x).unwrap(), g.upload(&bias).unwrap(), g.upload(&slot).unwrap());
-    let (l, sel, wts, count) = (g.alloc_zeroed(t * e * 4).unwrap(), g.alloc_zeroed(36).unwrap(), g.alloc_zeroed(36).unwrap(), g.alloc_zeroed(e * 4).unwrap());
+    let (l, sel, wts, count) = (g.alloc_zeroed(t * e * 4).unwrap(), g.alloc_zeroed(36 * 4).unwrap(), g.alloc_zeroed(36).unwrap(), g.alloc_zeroed(e * 4).unwrap());
     g.launch(gate, (e as u32, t as u32, 1), 256, 0, &[Arg::P(wb.ptr), Arg::P(xb.ptr), Arg::P(l.ptr), i(e), i(d)]).unwrap();
-    g.launch(route, (t as u32, 1, 1), 128, 0, &[Arg::P(l.ptr), Arg::P(bb.ptr), Arg::P(sb.ptr), Arg::P(sel.ptr), Arg::P(wts.ptr), Arg::P(count.ptr), i(e), Arg::F(scale)]).unwrap();
-    let (logits, sel, wts) = (g.download::<f32>(l.ptr, t * e).unwrap(), g.download::<i32>(sel.ptr, 9).unwrap(), g.download::<f32>(wts.ptr, 9).unwrap());
+    let taken = || (g.download::<i32>(sel.ptr, 36).unwrap(), g.download::<f32>(wts.ptr, 9).unwrap());
+    let serial = g.fp4.then(|| {
+        g.launch(g.k("ds_route"), (t as u32, 1, 1), 128, 0, &[Arg::P(l.ptr), Arg::P(bb.ptr), Arg::P(sb.ptr), Arg::P(sel.ptr), Arg::P(wts.ptr), Arg::P(0), i(e), Arg::F(scale)]).unwrap();
+        taken()
+    });
+    g.launch(plan, (1, 1, 1), 128 * t as u32, 0, &[Arg::P(l.ptr), Arg::P(bb.ptr), Arg::P(sb.ptr), Arg::P(sel.ptr), Arg::P(wts.ptr), Arg::P(count.ptr), i(e), i(t), Arg::F(scale)]).unwrap();
+    let (logits, (sel, wts)) = (g.download::<f32>(l.ptr, t * e).unwrap(), taken());
+    assert!(serial.is_none_or(|(s, w)| s[..9] == sel[..9] && w == wts), "routed one by one");
+    // each expert picked once, with the picks that took it
+    for p in 0..9 {
+        let mine: Vec<usize> = (0..9).filter(|&u| sel[24 + u] >> p & 1 == 1).collect();
+        assert!(mine.len() == 1 && sel[12 + mine[0]] == sel[p], "pick {p}: {sel:?}");
+    }
     let w: Vec<f32> = w.iter().map(|x| x.to_f32()).collect();
     let mut counts = vec![0u32; e];
     for j in 0..t {
@@ -274,7 +340,8 @@ fn router_and_picks() {
 fn races() {
     use luma::gpumodel::dspark::RACE_FIT;
     use luma::noise::{noise, row_key};
-    let Some((g, [blocks, pick])) = gpu(["ds_race_blocks", "ds_race_pick"]) else { return };
+    let g = Dev::new();
+    let [blocks, pick] = ["ds_race_blocks", "ds_race_pick"].map(|n| g.k(n));
     let mut r = Rng(0xfeed_beef_cafe_f00d);
     let bf = |v: &[f32]| -> Vec<half::bf16> { v.iter().map(|&x| half::bf16::from_f32(x)).collect() };
     let fit = g.upload(RACE_FIT.as_flattened()).unwrap();

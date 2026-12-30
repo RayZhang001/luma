@@ -1,8 +1,9 @@
 //! DSpark, the checkpoint's own draft model (`mtp.*`; `crate::dspark` is its CPU reference), cut down to fit beside the experts:
 //! three stages with a window of 128 tokens and a few of their experts, which read what the target's layers 37-39 take in and
 //! guess the next tokens all at once. Its guesses only choose what a several-token pass checks (pass.rs), never an output.
-//! Weights: a directory with `drafter.safetensors` and `config.json` (docs/formats.md, quant/dspark_pack.py). Compute
-//! capability 12.0 alone.
+//! Weights: a directory with `drafter.safetensors` and `config.json` (docs/formats.md, quant/dspark_pack.py). Matrix
+//! products run on the FP4 tensor cores of compute capability 12.0 (kernels/sm120a.cu), elsewhere on the 4-bit integer ones
+//! (kernels/dspark_int4.cuh): the same weights, activations in other roundings, so a few guesses differ.
 use super::*;
 
 /// positions a stage's ring of keys and values holds: the window and room for guesses
@@ -82,6 +83,8 @@ struct Stage {
 
 pub(super) struct Dspark {
     k: HashMap<&'static str, Kernel>,
+    /// the products run on FP4 tensor cores
+    fp4: bool,
     d: usize,
     inter: usize,
     v: usize,
@@ -128,9 +131,10 @@ pub(super) struct Dspark {
     mix: Buf,
     mix0: Buf,
     part: Buf,
-    /// columns and their scales
+    /// columns (two a row of activations) and `scale` bytes for each 32 values of one
     q: Buf,
     s: Buf,
+    scale: usize,
     y: Buf,
     qkv: Buf,
     qs: Buf,
@@ -198,15 +202,20 @@ fn at(b: &Buf, n: usize) -> Arg {
 }
 
 impl Dspark {
-    /// `noise`: the embedding of the token that stands for one to be guessed. None: this GPU has no FP4 tensor cores
-    pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Option<Dspark>> {
+    /// `noise`: the embedding of the token that stands for one to be guessed
+    pub(super) fn load(g: &Gpu, c: &crate::model::Config, dir: &std::path::Path, embed: impl Fn(usize, &mut [f32])) -> Result<Dspark> {
         let mut k = HashMap::new();
-        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route", "ds_route_plan", "ds_gate_up", "ds_gate_up_dedup", "ds_glu", "ds_down", "ds_down_dedup", "ds_down_add", "ds_pick_blocks", "ds_pick", "ds_race_blocks", "ds_race_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
-            let Some(f) = g.kernel_120a(n)? else { return Ok(None) };
-            k.insert(n, f);
+        let fp4 = g.kernel_120a("ds_gemv")?.is_some();
+        for n in ["ds_slices", "ds_norm_slices", "ds_gemv", "ds_kv", "ds_attn", "ds_gate", "ds_route_plan", "ds_gate_up_dedup", "ds_glu", "ds_down_dedup", "ds_down_add", "ds_pick_blocks", "ds_pick", "ds_race_blocks", "ds_race_pick", "ds_below", "ds_mean", "ds_mean_hb", "ds_start"] {
+            k.insert(n, g.kernel_120a(n)?.map_or_else(|| g.kernel(n), Ok)?);
         }
-        for n in ["ds_gemv", "ds_gate_up", "ds_gate_up_dedup", "ds_down", "ds_down_dedup"] {
-            g.set_smem(k[n], 2 * ROWS * (15360 / 8 + 15360 / 128) * 4)?;
+        if fp4 {
+            for n in ["ds_route", "ds_gate_up", "ds_down"] {
+                k.insert(n, g.kernel_120a(n)?.unwrap());
+            }
+            for n in ["ds_gemv", "ds_gate_up", "ds_gate_up_dedup", "ds_down", "ds_down_dedup"] {
+                g.set_smem(k[n], 2 * ROWS * (15360 / 8 + 15360 / 128) * 4)?;
+            }
         }
         for n in ["hc_bcast", "hc_pre_rms_rows", "hc_part", "hc_reduce_finish", "ablate_post_pre_norm_rows", "ablate_tail_cl"] {
             k.insert(n, g.kernel(n)?);
@@ -296,7 +305,9 @@ impl Dspark {
         let host_dev = host.dev_ptr(g)?;
         // the widest columns: the attention's outputs
         let cols = 2 * ROWS * (HEADS * HD).max(nl * d).max(4 * inter);
-        Ok(Some(Dspark {
+        // a block's UE8M0 byte, or DsScale (kernels/dspark_int4.cuh)
+        let scale = if fp4 { 1 } else { 8 };
+        Ok(Dspark {
             main_proj: w("main_proj", d, nl * d, 4)?,
             main_norm: raw("main_norm", d * 4)?,
             ctx_kv: w("ctx_kv", z * HD, d, 4)?,
@@ -327,7 +338,8 @@ impl Dspark {
             mix0: g.upload(&(0..ROWS * 24).map(|k| if k % 24 == 0 { 1f32 } else { 0.0 }).collect::<Vec<_>>())?,
             part: fz(ROWS * 25 * 8)?,
             q: g.alloc_zeroed(cols / 2)?,
-            s: g.alloc_zeroed(cols / 32)?,
+            s: g.alloc_zeroed(cols / 32 * scale)?,
+            scale,
             y: fz(ROWS * v.max(O_RANK).max(8 * inter))?,
             qkv: fz(ROWS * (Q_RANK + HD))?,
             qs: fz(ROWS * HEADS * HD)?,
@@ -347,6 +359,7 @@ impl Dspark {
             #[cfg(test)]
             prof: Default::default(),
             k,
+            fp4,
             d,
             inter,
             v,
@@ -356,7 +369,7 @@ impl Dspark {
             sinkhorn: c.sinkhorn_iters,
             route_scale: f("route_scale")?,
             limit: f("swiglu_limit")?,
-        }))
+        })
     }
 
     fn go(&self, g: &Gpu, name: &'static str, grid: (u32, u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
@@ -517,11 +530,15 @@ impl Dspark {
         self.go(g, "ds_norm_slices", (t as u32, 1, 1), 1024, 0, &[Arg::P(x), i(ldx), i(k), Arg::P(w.ptr), Arg::P(self.q.ptr), Arg::P(self.s.ptr), Arg::F(self.eps)])
     }
 
+    /// shared memory for `cols` columns of `k` values, where the products copy them there
+    fn staged(&self, cols: usize, k: usize) -> u32 {
+        if self.fp4 { (cols * (k / 8 + k / 128) * 4) as u32 } else { 0 }
+    }
+
     /// y [t][ldy] = w x the columns at q / s; `of`: the inputs of all of w's groups of rows
     #[allow(clippy::too_many_arguments)]
     fn gemv(&self, g: &Gpu, w: &W, q: u64, s: u64, y: u64, t: usize, of: usize, ldy: usize) -> Result<()> {
-        let smem = (2 * t * (w.k / 8 + w.k / 128) * 4) as u32;
-        self.go(g, "ds_gemv", (w.rows.div_ceil(16) as u32, 1, 1), 256, smem, &[Arg::P(w.q.ptr), Arg::P(w.s.ptr), Arg::P(q), Arg::P(s), Arg::P(y), i(w.rows), i(w.k), i(t), i(of), i(ldy)])
+        self.go(g, "ds_gemv", (w.rows.div_ceil(16) as u32, 1, 1), 256, self.staged(2 * t, w.k), &[Arg::P(w.q.ptr), Arg::P(w.s.ptr), Arg::P(q), Arg::P(s), Arg::P(y), i(w.rows), i(w.k), i(t), i(of), i(ldy)])
     }
 
     /// (as the target's `hc_mixes`) h's mixes, beside what the main stream does until `post`
@@ -544,7 +561,7 @@ impl Dspark {
     /// h takes a sublayer's output `a`; x: the next one's normed input
     fn post(&self, g: &Gpu, a: &Buf, mix: u64, norm: &Buf, t: usize, fast: bool) -> Result<()> {
         g.wait(self.join, false)?;
-        if fast && self.d <= 5120 {
+        if fast && self.fp4 {
             return self.go_cl(g, "ablate_tail_cl", (8 * t as u32, 1, 1), 128, 0, &[Arg::P(self.h.ptr), Arg::P(a.ptr), Arg::P(0), Arg::P(mix), Arg::P(norm.ptr), Arg::P(self.x.ptr), Arg::P(0), i(self.d), Arg::F(self.eps)], 8);
         }
         self.go(g, "ablate_post_pre_norm_rows", (t as u32, 1, 1), 1024, 0, &[Arg::P(self.h.ptr), Arg::P(a.ptr), Arg::P(0), Arg::P(mix), Arg::P(norm.ptr), Arg::P(self.x.ptr), Arg::P(self.hx.ptr), i(self.d), Arg::F(self.eps)])
@@ -607,7 +624,7 @@ impl Dspark {
         let (mix_a, mix_f) = (self.mix.ptr, self.mix.ptr + (ROWS * 24 * 4) as u64);
         let (q, s) = (self.q.ptr, self.s.ptr);
         static FAST_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_DSPARK_FAST").is_ok_and(|v| v == "0"));
-        let fast = *FAST_ON && self.d <= 5120 && 3 * 2 * self.inter >= t * EXPERTS && 3 * t * self.d <= self.y.bytes / 4;
+        let fast = !self.fp4 || *FAST_ON && self.d <= 5120 && 3 * 2 * self.inter >= t * EXPERTS && 3 * t * self.d <= self.y.bytes / 4;
         for (z, l) in self.stages.iter().enumerate() {
             let ring = self.rings.ptr + (z * RING * HD * 2) as u64;
             self.mixes(g, &l.hc_attn, mix_a, t)?;
@@ -652,17 +669,17 @@ impl Dspark {
                 g.record_aux(self.join)?;
                 self.go(g, "ds_gate", (EXPERTS as u32, tu, 1), 256, 0, &[Arg::P(l.gate.ptr), Arg::P(self.x.ptr), Arg::P(self.y.ptr), i(EXPERTS), i(d)])?;
                 self.go(g, "ds_route_plan", (1, 1, 1), 128 * tu, 0, &[Arg::P(self.y.ptr), Arg::P(l.bias.ptr), Arg::P(l.slot.ptr), Arg::P(self.sel.ptr), Arg::P(self.wts.ptr), count, i(EXPERTS), i(t), Arg::F(self.route_scale)])?;
-                self.go(g, "ds_gate_up_dedup", (rows.div_ceil(16) as u32, 3 * tu, 1), 256, (2 * t * (d / 8 + d / 128) * 4) as u32, &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d), i(t)])?;
+                self.go(g, "ds_gate_up_dedup", (rows.div_ceil(16) as u32, 3 * tu, 1), 256, self.staged(2 * t, d), &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d), i(t)])?;
                 g.wait(self.join2, false)?;
                 self.go(g, "ds_glu", ((inter as u32).div_ceil(256), tu, 4), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.wts.ptr), Arg::P(q), Arg::P(s), i(inter), Arg::F(self.limit), i(t)])?;
                 g.record(self.fork2, false)?;
                 g.wait_aux(self.fork2)?;
                 g.set_aux(true);
-                let r = self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32) as u64, self.a.ptr, t, inter, d);
+                let r = self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32 * self.scale) as u64, self.a.ptr, t, inter, d);
                 g.set_aux(false);
                 r?;
                 g.record_aux(self.join2)?;
-                self.go(g, "ds_down_dedup", (d.div_ceil(16) as u32, 3 * tu, 1), 256, (2 * t * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(d), i(inter), i(t)])?;
+                self.go(g, "ds_down_dedup", (d.div_ceil(16) as u32, 3 * tu, 1), 256, self.staged(2 * t, inter), &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(d), i(inter), i(t)])?;
                 g.wait(self.join2, false)?;
                 self.go(g, "ds_down_add", (d.div_ceil(256) as u32, tu, 1), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.a.ptr), i(d)])?;
             } else {
@@ -671,11 +688,11 @@ impl Dspark {
                 self.go(g, "ds_gate", (EXPERTS as u32, tu, 1), 256, 0, &[Arg::P(l.gate.ptr), Arg::P(self.x.ptr), Arg::P(self.y.ptr), i(EXPERTS), i(d)])?;
                 self.go(g, "ds_route", (tu, 1, 1), 128, 0, &[Arg::P(self.y.ptr), Arg::P(l.bias.ptr), Arg::P(l.slot.ptr), Arg::P(self.sel.ptr), Arg::P(self.wts.ptr), count, i(EXPERTS), Arg::F(self.route_scale)])?;
                 // gate and up rows [t][3 picks, the shared expert][2 inter]
-                self.go(g, "ds_gate_up", (rows.div_ceil(16) as u32, tu, 3), 256, (2 * (d / 8 + d / 128) * 4) as u32, &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d)])?;
+                self.go(g, "ds_gate_up", (rows.div_ceil(16) as u32, tu, 3), 256, self.staged(2, d), &[Arg::P(l.gu.q.ptr), Arg::P(l.gu.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.y.ptr), i(rows), i(d)])?;
                 self.gemv(g, &l.sh_gu, q, s, self.y.ptr + (3 * rows * 4) as u64, t, d, 4 * rows)?;
                 self.go(g, "ds_glu", ((inter as u32).div_ceil(256), tu, 4), 256, 0, &[Arg::P(self.y.ptr), Arg::P(self.wts.ptr), Arg::P(q), Arg::P(s), i(inter), Arg::F(self.limit), i(t)])?;
-                self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32) as u64, self.a.ptr, t, inter, d)?;
-                self.go(g, "ds_down", (d.div_ceil(16) as u32, tu, 1), 256, (6 * (inter / 8 + inter / 128) * 4) as u32, &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.a.ptr), i(d), i(inter)])?;
+                self.gemv(g, &l.sh_dn, q + (sh * inter / 2) as u64, s + (sh * inter / 32 * self.scale) as u64, self.a.ptr, t, inter, d)?;
+                self.go(g, "ds_down", (d.div_ceil(16) as u32, tu, 1), 256, self.staged(6, inter), &[Arg::P(l.dn.q.ptr), Arg::P(l.dn.s.ptr), Arg::P(self.sel.ptr), Arg::P(q), Arg::P(s), Arg::P(self.a.ptr), i(d), i(inter)])?;
             }
             self.post(g, &self.a, mix_f, &l.next_norm, t, fast)?;
         }
@@ -736,7 +753,7 @@ mod tests {
         assert!([0.0, 0.5, 0.999].iter().all(|&u| g.drawn(2, u) > 0.98));
     }
 
-    /// LUMA_DSPARK's golden rows (golden.safetensors beside it, the packer's own arithmetic in PyTorch), then what a call takes
+    /// LUMA_DSPARK's golden rows (golden.safetensors beside it, quant/dspark_golden.py), then what a call takes
     #[test]
     #[ignore]
     fn golden() {
@@ -749,7 +766,7 @@ mod tests {
         let c = crate::model::Config { n_layers: 40, dim: 5120, hc: 4, head_dim: HD, n_heads: HEADS, vocab: 129280, eps: 1e-20, hc_eps: 1e-6, sinkhorn_iters: 20, ..Default::default() };
         let noise = f("noise");
         let used = g.mem_info().unwrap().0;
-        let mut n = Dspark::load(&g, &c, &dir, |_, x| x.copy_from_slice(&noise)).unwrap().expect("compute capability 12.0");
+        let mut n = Dspark::load(&g, &c, &dir, |_, x| x.copy_from_slice(&noise)).unwrap();
         println!("{} MB of VRAM", (used - g.mem_info().unwrap().0) / 1_000_000);
         if n.words.is_some() {
             // other words in and out again: the rows are the pack's
@@ -763,15 +780,15 @@ mod tests {
             assert!(bytes(&n) == pack, "the pack's rows did not come back");
         }
         let (feats, tok, embed, ids, p) = (bf("feats"), u("tok"), f("embed"), u("ids3"), f("p3"));
-        let (first, w, d) = (172, n.row() / 4, c.dim);
-        // rows 172 .. 300 as a prompt's end, then one by one
-        g.htod_sync(n.tail.ptr, &feats[..128 * w]).unwrap();
-        n.prompt(&g, first, 128).unwrap();
+        let (w, d) = (n.row() / 4, c.dim);
+        // the window as a prompt's end, then one by one
+        g.htod_sync(n.tail.ptr, &feats[..WINDOW * w]).unwrap();
+        n.prompt(&g, 0, WINDOW).unwrap();
         let (mut same, mut off, mut all) = (0, 0f32, vec![]);
         for (r, &t) in tok.iter().enumerate() {
-            let pos = 300 + r;
+            let pos = WINDOW + r;
             n.room(&g, pos, 1).unwrap();
-            g.htod_sync(n.dst(), &feats[(pos - first) * w..(pos - first + 1) * w]).unwrap();
+            g.htod_sync(n.dst(), &feats[pos * w..(pos + 1) * w]).unwrap();
             n.read(1);
             let got = n.draft(&g, pos + 1, t, None, |x| x.copy_from_slice(&embed[r * d..(r + 1) * d])).unwrap().unwrap();
             all.push(got.map(|x| (x.tok, x.p.to_bits())));
@@ -792,15 +809,15 @@ mod tests {
                 off = off.max((got[j].p - p[r * 3 + j]).abs());
             }
         }
-        println!("{same} of {} guesses as PyTorch's, probabilities within {off:.3}", 3 * tok.len());
+        println!("{same} of {} guesses as the reference's, probabilities within {off:.3}", 3 * tok.len());
         // the same rows again, each read ahead with two behind it that do not stay: the same guesses, bit for bit
         let bg = g.bg_stream().unwrap();
-        g.htod_sync(n.tail.ptr, &feats[..128 * w]).unwrap();
-        n.prompt(&g, first, 128).unwrap();
+        g.htod_sync(n.tail.ptr, &feats[..WINDOW * w]).unwrap();
+        n.prompt(&g, 0, WINDOW).unwrap();
         for (r, &t) in tok.iter().enumerate() {
-            let pos = 300 + r;
+            let pos = WINDOW + r;
             n.room(&g, pos, 3).unwrap();
-            let rows = [pos - first, r, r + 7].map(|x| &feats[x * w..(x + 1) * w]).concat();
+            let rows = [pos, r, r + 7].map(|x| &feats[x * w..(x + 1) * w]).concat();
             g.htod_sync(n.dst(), &rows).unwrap();
             n.ahead(&g, &bg, 3).unwrap();
             assert_eq!(n.done, n.kept + 3, "row {r} was not read ahead");
@@ -811,7 +828,7 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         for k in 0..300 {
-            let pos = 332 + 2 * k;
+            let pos = WINDOW + tok.len() + 2 * k;
             n.room(&g, pos, 2).unwrap();
             n.read(2);
             n.draft(&g, pos + 2, tok[k % 32], None, |x| x.copy_from_slice(&embed[k % 32 * d..(k % 32 + 1) * d])).unwrap();
@@ -851,6 +868,6 @@ mod tests {
         rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
         println!("one small launch and a sync: {empty:.1} us; each kernel alone, less that, us a call x launches a draft:");
         rows.iter().for_each(|((k, grid), (us, c))| println!("  {k:28} {grid:?}: {:.1} x {} = {:.1}", us / *c as f64 - empty, c / 100, (us / *c as f64 - empty) * *c as f64 / 100.0));
-        assert!(same * 10 >= 9 * 3 * tok.len(), "{same} guesses as PyTorch's");
+        assert!(same * 10 >= 9 * 3 * tok.len(), "{same} guesses as the reference's");
     }
 }

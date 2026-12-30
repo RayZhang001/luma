@@ -229,7 +229,7 @@ the EXL3 6-bit dense half). Even a short prompt can use drafts: each row attends
 
 DeepSeek's checkpoint has a draft model of its own, DSpark (`mtp.*`; `dspark.rs` is its CPU reference): three stages with a
 window of 128 tokens and 128 experts each, which read what layers 37-39 take in and guess several tokens at once. With
-`LUMA_DSPARK` the server runs it (`gpumodel/dspark.rs`, `kernels/sm120a.cu`) beside the drafts copied from the
+`LUMA_DSPARK` the server runs it (`gpumodel/dspark.rs`, `kernels/dspark.cuh`) beside the drafts copied from the
 conversation.
 
 - **Only guesses.** The passes above check them, so replies stay the ones single steps give, whatever the draft model
@@ -244,7 +244,11 @@ conversation.
   [0, 1) judges a guess (`Guess::drawn`).
 - **Tensor cores on both sides.** Activations are cut into two MXFP4 columns, the values and what the first cut leaves of
   them, and multiplied on the FP4 tensor cores of compute capability 12.0; the 2-bit weights are expanded to MXFP4 in
-  registers. A call takes 0.7 ms on an RTX 5090.
+  registers (`kernels/sm120a.cu`). Other GPUs multiply on their 4-bit integer tensor cores (`kernels/dspark_int4.cuh`):
+  activations are 8-bit integers with a scale per 32 values, cut into two 4-bit digits. An MXFP4 weight is the sum of two
+  4-bit integers, made in registers, and so is a 2-bit one, so a tensor core's 64 inputs take a block of 32 weights and its scale
+  stays apart. The guesses differ now and then between the two, the weights and the memory they take do not. A call takes
+  0.56 ms on an RTX 5090 and 1.2 ms on an RTX 3090, there mostly the time to read the weights.
 - **When it is asked.** Before each pass the copied drafts are looked up. The draft model is asked as well where that has
   paid lately, by how likely the first copied token is and by the conversation's last token, and now and then where it has
   not. How often a guess is right is learned by its place and the probability it came with. The two sources are judged

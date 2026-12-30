@@ -77,6 +77,7 @@ count as passed):
 | `tests/t16_real.rs` | `LUMA_T16_DATA`, `LUMA_T16_EXPECT` | real T16 blocks against dsx's own results |
 | `tests/t16_gguf.rs` | `LUMA_T16_GGUF` | a T16 GGUF through the loader |
 | `tests/gpu_t16.rs` | | T16 GPU decode and prefill; `t16_decode_speed` (with `T16_SPEED_M1=1` for EXL3), `t16_mixed_layer_decode`, `mxfp4_prefill_dequant` |
+| `gpumodel::dspark::tests::golden` (`#[ignore]`) | `LUMA_DSPARK`: a draft model's directory with `golden.safetensors` in it, written by `quant/dspark_golden.py` | the draft model's guesses on the GPU against numpy's, and the time of a call and of each kernel |
 | `tests/exl3_real.rs`, `tests/gpu_exl3.rs` | `LUMA_EXL3_DATA` (written by `quant/exl3_oracle.py`) | real EXL3 matrices against exllamav3's own `reconstruct`, bit for bit |
 | `tests/gpu_lend.rs` | | the lent tail, including mixed T16 / EXL3 layers (layers 3 / 4) |
 | `tests/qwen_strata.rs` | fixture `tests/data/qwen38-strata-reference.json.gz` (written by `tests/qwen_strata_reference.py`) | Qwen3.8 tokenizer (584 strings), rendered prompts (22 request shapes, text and ids) and output parser (123 delta streams) against Strata's code |

@@ -458,7 +458,7 @@ mod ymmv {
     }
 
     /// Loads both big-endian dword vectors `(d0, d1)` for quad `G` using 8 unaligned `u64` loads,
-    /// zero branches, and zero stack-array store-to-load stalls.
+    /// zero branches, and zero stack-array store-to-load stalls. Retained for `mod ymm` (`K2 == 8`).
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn load_d_pair<const K2: usize, const G: usize>(t: *const u8) -> (__m256i, __m256i) {
@@ -511,34 +511,102 @@ mod ymmv {
         }
     }
 
+    const fn seg_mask(k2: usize, g: usize, h: usize, ch: usize, seg: usize) -> ([i8; 16], bool) {
+        let tb = 16 * k2;
+        let mut m = [-1i8; 16];
+        let mut used = false;
+        let mut i = 0;
+        while i < 4 {
+            let l = ch * 4 + i;
+            let c = h * 8 + l;
+            let p0 = 32 * (c & 7) + 8 * g + 4 * (c >> 3);
+            let eb = (hend_c(k2, p0 + 3) - 1) / 8;
+            let mut b = 0;
+            while b < 4 {
+                let idx = (eb + tb - b) % tb;
+                if idx / 16 == seg {
+                    m[4 * i + b] = (idx % 16) as i8;
+                    used = true;
+                }
+                b += 1;
+            }
+            i += 1;
+        }
+        (m, used)
+    }
+
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
+    unsafe fn m128_mask<const K2: usize, const G: usize, const H: usize, const CH: usize, const SEG: usize>() -> __m128i {
         unsafe {
-            let (base, delta, _, _) = params(K2, G);
-            let off_h = base + if H == 0 { 0 } else { delta as isize };
-            let tb = 16 * K2;
-            let load_u32 = |l: usize| -> i32 {
-                let off = off_h + (l * 2 * K2) as isize;
-                if off >= 0 {
-                    core::ptr::read_unaligned(t.add(off as usize) as *const u32) as i32
-                } else {
-                    let b0 = *t.add((off + tb as isize) as usize) as u32;
-                    let b1 = *t.add(((off + 1 + tb as isize) % tb as isize) as usize) as u32;
-                    let b2 = *t.add(((off + 2 + tb as isize) % tb as isize) as usize) as u32;
-                    let b3 = *t.add(((off + 3 + tb as isize) % tb as isize) as usize) as u32;
-                    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as i32
-                }
-            };
-            let v = _mm256_setr_epi32(
-                load_u32(0), load_u32(1), load_u32(2), load_u32(3),
-                load_u32(4), load_u32(5), load_u32(6), load_u32(7),
-            );
-            let bswap = _mm256_setr_epi8(
-                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-            );
-            _mm256_shuffle_epi8(v, bswap)
+            _mm_loadu_si128(const { &seg_mask(K2, G, H, CH, SEG).0 }.as_ptr() as *const __m128i)
+        }
+    }
+
+    /// Hoists whole-tile 128-bit XMM loads (`K2` loads total per tile) and runs
+    /// compile-time pruned `vpshufb`/`vpor` directly on those registers, avoiding
+    /// both wraparound branches and any read past `16 * K2` bytes.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_d_from_segs<const K2: usize, const G: usize, const H: usize>(segs: &[__m128i; 8]) -> __m256i {
+        unsafe {
+            macro_rules! build_ch {
+                ($ch:expr) => {{
+                    let mut acc = _mm_setzero_si128();
+                    macro_rules! try_seg {
+                        ($s:expr, $has_any:ident) => {
+                            if $s < K2 && const { seg_mask(K2, G, H, $ch, $s).1 } {
+                                let p = _mm_shuffle_epi8(segs[$s], m128_mask::<K2, G, H, $ch, $s>());
+                                acc = if $has_any { _mm_or_si128(acc, p) } else { p };
+                                $has_any = true;
+                            }
+                        };
+                    }
+                    let mut _has_any = false;
+                    try_seg!(0, _has_any);
+                    try_seg!(1, _has_any);
+                    try_seg!(2, _has_any);
+                    try_seg!(3, _has_any);
+                    try_seg!(4, _has_any);
+                    try_seg!(5, _has_any);
+                    try_seg!(6, _has_any);
+                    try_seg!(7, _has_any);
+                    let _ = _has_any;
+                    acc
+                }};
+            }
+            let lo = build_ch!(0);
+            let hi = build_ch!(1);
+            _mm256_set_m128i(hi, lo)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_tile_segs<const K2: usize>(t: *const u8) -> [__m128i; 8] {
+        unsafe {
+            let z = _mm_setzero_si128();
+            [
+                if 0 < K2 { _mm_loadu_si128(t as *const __m128i) } else { z },
+                if 1 < K2 { _mm_loadu_si128(t.add(16) as *const __m128i) } else { z },
+                if 2 < K2 { _mm_loadu_si128(t.add(32) as *const __m128i) } else { z },
+                if 3 < K2 { _mm_loadu_si128(t.add(48) as *const __m128i) } else { z },
+                if 4 < K2 { _mm_loadu_si128(t.add(64) as *const __m128i) } else { z },
+                if 5 < K2 { _mm_loadu_si128(t.add(80) as *const __m128i) } else { z },
+                if 6 < K2 { _mm_loadu_si128(t.add(96) as *const __m128i) } else { z },
+                if 7 < K2 { _mm_loadu_si128(t.add(112) as *const __m128i) } else { z },
+            ]
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load_d_pair_segs<const K2: usize, const G: usize>(segs: &[__m128i; 8]) -> (__m256i, __m256i) {
+        unsafe {
+            let (_, delta, _, _) = params(K2, G);
+            let d0 = load_d_from_segs::<K2, G, 0>(segs);
+            let d1 = if delta == 0 { d0 } else { load_d_from_segs::<K2, G, 1>(segs) };
+            (d0, d1)
         }
     }
 
@@ -569,7 +637,7 @@ mod ymmv {
     #[target_feature(enable = "avx2,avxvnni")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn step_unpacked_pair<const N: usize, const K2: usize, const G: usize>(
-        t: *const u8,
+        segs: &[__m128i; 8],
         kb: usize,
         x: &[*const i32; N],
         mask16: __m256i,
@@ -579,7 +647,7 @@ mod ymmv {
     ) {
         unsafe {
             let (_, _, sh0, sh1) = params(K2, G);
-            let (d0, d1) = load_d_pair::<K2, G>(t);
+            let (d0, d1) = load_d_pair_segs::<K2, G>(segs);
             macro_rules! win {
                 ($i:expr) => {{
                     let w0 = _mm256_and_si256(shr_const(d0, sh0[$i]), mask16);
@@ -604,8 +672,46 @@ mod ymmv {
     #[inline]
     #[target_feature(enable = "avx2,avxvnni")]
     #[allow(clippy::too_many_arguments)]
+    unsafe fn step_unpacked_pair_dual<const N: usize, const K2: usize, const G: usize>(
+        segs: &[__m128i; 8],
+        kb: usize,
+        x: &[*const i32; N],
+        mask16: __m256i,
+        mul: __m256i,
+        acc0a: &mut [__m256i; N],
+        acc0b: &mut [__m256i; N],
+        acc1a: &mut [__m256i; N],
+        acc1b: &mut [__m256i; N],
+    ) {
+        unsafe {
+            let (_, _, sh0, sh1) = params(K2, G);
+            let (d0, d1) = load_d_pair_segs::<K2, G>(segs);
+            macro_rules! win {
+                ($i:expr, $a0:ident, $a1:ident) => {{
+                    let w0 = _mm256_and_si256(shr_const(d0, sh0[$i]), mask16);
+                    let w1 = _mm256_and_si256(shr_const(d1, sh1[$i]), mask16);
+                    let p0 = _mm256_mullo_epi32(w0, mul);
+                    let p1 = _mm256_mullo_epi32(w1, mul);
+                    let r = 2 * G + ($i & 1) + 8 * ($i >> 1);
+                    for j in 0..N {
+                        let qv = _mm256_set1_epi32(*x[j].add(16 * kb + r));
+                        $a0[j] = _mm256_dpbusd_avx_epi32($a0[j], p0, qv);
+                        $a1[j] = _mm256_dpbusd_avx_epi32($a1[j], p1, qv);
+                    }
+                }};
+            }
+            win!(0, acc0a, acc1a);
+            win!(1, acc0b, acc1b);
+            win!(2, acc0a, acc1a);
+            win!(3, acc0b, acc1b);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,avxvnni")]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn step_packed_half<const N: usize, const K2: usize, const G: usize, const H: usize>(
-        t: *const u8,
+        segs: &[__m128i; 8],
         kb: usize,
         x: &[*const i32; N],
         mask16: __m256i,
@@ -616,7 +722,7 @@ mod ymmv {
         unsafe {
             let (_, _, sh0, sh1) = params(K2, G);
             let sh = if H == 0 { sh0 } else { sh1 };
-            let d = load_d_single::<K2, G, H>(t);
+            let d = load_d_from_segs::<K2, G, H>(segs);
             macro_rules! pair {
                 ($p:expr) => {{
                     let wa = _mm256_and_si256(shr_const(d, sh[2 * $p]), mask16);
@@ -641,7 +747,7 @@ mod ymmv {
 
     const PACK_MIN: usize = 4;
 
-    /// Unpacked path for `N = 1..3`: both halves fit comfortably in 16 YMM registers (2..6 accumulators).
+    /// Unpacked path for `N = 1..3`: `N=1..2` use dual accumulators per half to break `vpdpbusd` latency chains.
     #[inline]
     #[target_feature(enable = "avx2,avxvnni,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
@@ -663,15 +769,33 @@ mod ymmv {
                 }
                 let col = m.as_ptr().add(nb * kt * tb);
                 for gr in g0..g1 {
-                    let mut acc0 = [_mm256_setzero_si256(); N];
-                    let mut acc1 = [_mm256_setzero_si256(); N];
-                    for kb in 16 * gr..16 * gr + 16 {
-                        let t = col.add(kb * tb);
-                        step_unpacked_pair::<N, K2, 0>(t, kb, &x, mask16, mul, &mut acc0, &mut acc1);
-                        step_unpacked_pair::<N, K2, 1>(t, kb, &x, mask16, mul, &mut acc0, &mut acc1);
-                        step_unpacked_pair::<N, K2, 2>(t, kb, &x, mask16, mul, &mut acc0, &mut acc1);
-                        step_unpacked_pair::<N, K2, 3>(t, kb, &x, mask16, mul, &mut acc0, &mut acc1);
-                    }
+                    let (acc0, acc1) = if N <= 2 {
+                        let mut acc0a = [_mm256_setzero_si256(); N];
+                        let mut acc0b = [_mm256_setzero_si256(); N];
+                        let mut acc1a = [_mm256_setzero_si256(); N];
+                        let mut acc1b = [_mm256_setzero_si256(); N];
+                        for kb in 16 * gr..16 * gr + 16 {
+                            let segs = load_tile_segs::<K2>(col.add(kb * tb));
+                            step_unpacked_pair_dual::<N, K2, 0>(&segs, kb, &x, mask16, mul, &mut acc0a, &mut acc0b, &mut acc1a, &mut acc1b);
+                            step_unpacked_pair_dual::<N, K2, 1>(&segs, kb, &x, mask16, mul, &mut acc0a, &mut acc0b, &mut acc1a, &mut acc1b);
+                            step_unpacked_pair_dual::<N, K2, 2>(&segs, kb, &x, mask16, mul, &mut acc0a, &mut acc0b, &mut acc1a, &mut acc1b);
+                            step_unpacked_pair_dual::<N, K2, 3>(&segs, kb, &x, mask16, mul, &mut acc0a, &mut acc0b, &mut acc1a, &mut acc1b);
+                        }
+                        let a0: [__m256i; N] = std::array::from_fn(|j| _mm256_add_epi32(acc0a[j], acc0b[j]));
+                        let a1: [__m256i; N] = std::array::from_fn(|j| _mm256_add_epi32(acc1a[j], acc1b[j]));
+                        (a0, a1)
+                    } else {
+                        let mut acc0 = [_mm256_setzero_si256(); N];
+                        let mut acc1 = [_mm256_setzero_si256(); N];
+                        for kb in 16 * gr..16 * gr + 16 {
+                            let segs = load_tile_segs::<K2>(col.add(kb * tb));
+                            step_unpacked_pair::<N, K2, 0>(&segs, kb, &x, mask16, mul, &mut acc0, &mut acc1);
+                            step_unpacked_pair::<N, K2, 1>(&segs, kb, &x, mask16, mul, &mut acc0, &mut acc1);
+                            step_unpacked_pair::<N, K2, 2>(&segs, kb, &x, mask16, mul, &mut acc0, &mut acc1);
+                            step_unpacked_pair::<N, K2, 3>(&segs, kb, &x, mask16, mul, &mut acc0, &mut acc1);
+                        }
+                        (acc0, acc1)
+                    };
                     for j in 0..N {
                         let s = *acts[j].s.get_unchecked(gr);
                         let off = _mm256_set1_epi32(510 * s);
@@ -717,11 +841,11 @@ mod ymmv {
                 for gr in g0..g1 {
                     let mut acc0 = [_mm256_setzero_si256(); N];
                     for kb in 16 * gr..16 * gr + 16 {
-                        let t = col.add(kb * tb);
-                        step_packed_half::<N, K2, 0, 0>(t, kb, &x, mask16, mul, ones, &mut acc0);
-                        step_packed_half::<N, K2, 1, 0>(t, kb, &x, mask16, mul, ones, &mut acc0);
-                        step_packed_half::<N, K2, 2, 0>(t, kb, &x, mask16, mul, ones, &mut acc0);
-                        step_packed_half::<N, K2, 3, 0>(t, kb, &x, mask16, mul, ones, &mut acc0);
+                        let segs = load_tile_segs::<K2>(col.add(kb * tb));
+                        step_packed_half::<N, K2, 0, 0>(&segs, kb, &x, mask16, mul, ones, &mut acc0);
+                        step_packed_half::<N, K2, 1, 0>(&segs, kb, &x, mask16, mul, ones, &mut acc0);
+                        step_packed_half::<N, K2, 2, 0>(&segs, kb, &x, mask16, mul, ones, &mut acc0);
+                        step_packed_half::<N, K2, 3, 0>(&segs, kb, &x, mask16, mul, ones, &mut acc0);
                     }
                     for j in 0..N {
                         let s = *acts[j].s.get_unchecked(gr);
@@ -732,11 +856,11 @@ mod ymmv {
                     }
                     let mut acc1 = [_mm256_setzero_si256(); N];
                     for kb in 16 * gr..16 * gr + 16 {
-                        let t = col.add(kb * tb);
-                        step_packed_half::<N, K2, 0, 1>(t, kb, &x, mask16, mul, ones, &mut acc1);
-                        step_packed_half::<N, K2, 1, 1>(t, kb, &x, mask16, mul, ones, &mut acc1);
-                        step_packed_half::<N, K2, 2, 1>(t, kb, &x, mask16, mul, ones, &mut acc1);
-                        step_packed_half::<N, K2, 3, 1>(t, kb, &x, mask16, mul, ones, &mut acc1);
+                        let segs = load_tile_segs::<K2>(col.add(kb * tb));
+                        step_packed_half::<N, K2, 0, 1>(&segs, kb, &x, mask16, mul, ones, &mut acc1);
+                        step_packed_half::<N, K2, 1, 1>(&segs, kb, &x, mask16, mul, ones, &mut acc1);
+                        step_packed_half::<N, K2, 2, 1>(&segs, kb, &x, mask16, mul, ones, &mut acc1);
+                        step_packed_half::<N, K2, 3, 1>(&segs, kb, &x, mask16, mul, ones, &mut acc1);
                     }
                     for j in 0..N {
                         let s = *acts[j].s.get_unchecked(gr);

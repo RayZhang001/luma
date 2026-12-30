@@ -13,6 +13,8 @@ pub mod dspark;
 mod engram_io;
 mod pass;
 mod prefill;
+mod rows;
+mod shard;
 mod trade;
 mod vision;
 pub use pass::{PASS_T, RowPost, draft_on};
@@ -88,8 +90,9 @@ fn exl3_dense_keys(name: &str) -> Option<Vec<String>> {
     }
 }
 
-/// upload the EXL3 matrices `keys` of `st` in place of the GGUF matrix `w` (same inputs, outputs batched)
-fn up_m1(g: &Gpu, st: &crate::safetensors::SafeTensors, keys: &[String], w: &Mat) -> Result<DMat> {
+/// the EXL3 matrices `keys` of `st` one after the other, each its trellis, input scales and output scales, for (some of) the
+/// GGUF matrix `w`
+fn read_m1(st: &crate::safetensors::SafeTensors, keys: &[String], w: &Mat) -> Result<(Vec<u8>, M1Dense)> {
     let mut blob: Vec<u8> = vec![];
     let (mut k2, mut kk, mut nn) = (0, 0, 0);
     for key in keys {
@@ -107,10 +110,16 @@ fn up_m1(g: &Gpu, st: &crate::safetensors::SafeTensors, keys: &[String], w: &Mat
         blob.extend_from_slice(suh);
         blob.extend_from_slice(svh);
     }
-    let batch = keys.len();
-    anyhow::ensure!(kk == w.cols && nn * batch == w.rows, "{}: EXL3 {kk} x {nn} x {batch} for GGUF {} x {}", w.name, w.cols, w.rows);
+    anyhow::ensure!(kk == w.cols && nn > 0 && w.rows % nn == 0 && nn * keys.len() <= w.rows, "{}: EXL3 {kk} x {nn} x {} for GGUF {} x {}", w.name, keys.len(), w.cols, w.rows);
     anyhow::ensure!(kk % 256 == 0 && nn % 128 == 0, "{}: {kk} x {nn} is not a multiple of 256 x 128", w.name);
-    Ok(DMat { buf: g.upload(&blob)?, scale: None, ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: false, q8r: false, q6: None, m1: Some(M1Dense { k2, batch, k: kk, n: nn }) })
+    Ok((blob, M1Dense { k2, batch: keys.len(), k: kk, n: nn }))
+}
+
+/// upload the EXL3 matrices `keys` of `st` in place of the GGUF matrix `w` (same inputs, outputs batched)
+fn up_m1(g: &Gpu, st: &crate::safetensors::SafeTensors, keys: &[String], w: &Mat) -> Result<DMat> {
+    let (blob, m1) = read_m1(st, keys, w)?;
+    anyhow::ensure!(m1.n * m1.batch == w.rows, "{}: EXL3 {} x {} x {} for GGUF {} x {}", w.name, m1.k, m1.n, m1.batch, w.cols, w.rows);
+    Ok(DMat { buf: g.upload(&blob)?, scale: None, ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: false, q8r: false, q6: None, m1: Some(m1) })
 }
 
 impl DMat {
@@ -302,6 +311,8 @@ pub struct GpuModel<'m> {
     exp1: Option<crate::experts::GpuExperts>,
     /// LUMA_GPUS: the expert GPUs past GPU1, which work as it does (`xg`)
     more: Vec<MoreGpu>,
+    /// LUMA_SPLIT (gpumodel/shard.rs): the dense half's parts on the expert GPUs
+    split: Option<shard::Shards>,
     /// LUMA_G1_SPLIT (one-token decode): this layer's two GPU1 type pairs run on GPU1's two streams, each sum in its own
     /// row of GPU1's slot (set by step_layer for the layer it enqueues)
     g1_split_layer: bool,
@@ -457,6 +468,8 @@ pub struct GpuModel<'m> {
     /// layer's attention weights with real loads (l2_prefetch_ld) on this low-priority stream, ordered after the main
     /// stream's work by the event; nothing waits for it
     l2pf_ld: Option<(crate::gpu::Event, crate::gpu::BgStream)>,
+    /// the same for the draft model's `ahead`, on a GPU without `l2pf_ld`
+    ds_bg: Option<(crate::gpu::Event, crate::gpu::BgStream)>,
     /// LUMA_SH_STREAM: high-priority stream and fork/join events for running the shared expert beside routed experts
     /// (mode 1: after router+lookahead, 2: from FFN input using a disjoint slice of `tmp`)
     sh_stream: Option<(crate::gpu::Event, crate::gpu::Event, crate::gpu::BgStream, u8)>,
@@ -1213,6 +1226,154 @@ fn load_ablate(g: &Gpu, c: &crate::model::Config) -> Result<Vec<[Option<Buf>; 3]
     Ok(out)
 }
 
+/// the shared memory the several-row kernels are launched with at most
+fn set_row_smem(g: &Gpu, k: &HashMap<&'static str, Kernel>) -> Result<()> {
+    for kn in ["m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef", "sparse_attn_tile", "sparse_attn_tile_rows"] {
+        g.set_smem(k[kn], 96 * 1024)?;
+    }
+    Ok(())
+}
+
+/// The dense half's matrices onto one GPU
+struct Upload<'a> {
+    g: &'a Gpu,
+    /// LUMA_DENSE_EXL3
+    st: Option<&'a crate::safetensors::SafeTensors>,
+    /// LUMA_SPLIT: only this card's part of the matrices it cuts, and no Engram projection
+    part: Option<&'a shard::Part>,
+    c: &'a crate::model::Config,
+    dense_q6: bool,
+}
+
+impl<'a> Upload<'a> {
+    fn new(g: &'a Gpu, st: Option<&'a crate::safetensors::SafeTensors>, part: Option<&'a shard::Part>, c: &'a crate::model::Config) -> Result<Upload<'a>> {
+        // the Q8_0 dense half requantized to 6 bits by default (LUMA_DENSE_Q6=0: Q8 as shipped): ~1.5 GB of
+        // VRAM back for ~145 more experts and fewer bytes per GEMV; 2026-10-18: decode +4-14%, held-out KL 0.4595 -> 0.4664
+        Ok(Upload { g, st, part, c, dense_q6: std::env::var("LUMA_DENSE_Q6").map_or(true, |v| v != "0") })
+    }
+
+    fn mat(&self, w: &Mat) -> Result<DMat> {
+        let g = self.g;
+        if let (Some(st), Some(keys)) = (self.st, exl3_dense_keys(&w.name)) {
+            if let Some((p, which)) = self.part.zip(shard::Which::of(&w.name)) {
+                return shard::up_part(g, st, self.c, w, which, p);
+            }
+            return up_m1(g, st, &keys, w);
+        }
+        if w.ty == GType::Q8_0 && self.dense_q6 && w.cols % 256 == 0 {
+            // decode the Q8_0 rows, requantize to 6 bits (ggml's Q6_K algorithm), upload as planes
+            let (rows, k) = (w.rows, w.cols);
+            let (mut lo, mut hi, mut sc, mut d) = (vec![0u8; rows * k / 2], vec![0u8; rows * k / 4], vec![0i8; rows * k / 16], vec![0u16; rows * k / 256]);
+            use rayon::prelude::*;
+            lo.par_chunks_mut(k / 2).zip(hi.par_chunks_mut(k / 4)).zip(sc.par_chunks_mut(k / 16)).zip(d.par_chunks_mut(k / 256)).enumerate().for_each(|(r, (((lo, hi), sc), d))| {
+                let mut x = vec![0f32; k];
+                w.dequant(r, &mut x);
+                crate::q6::quantize_row(&x, lo, hi, sc, d);
+            });
+            return Ok(DMat { buf: g.upload(&lo)?, scale: None, ty: w.ty, rows, cols: k, act_fp8: w.act_fp8, q8r: false, q6: Some((g.upload(&hi)?, g.upload(&sc)?, g.upload(&d)?)), m1: None });
+        }
+        if w.ty == GType::Q6K {
+            // Q6_K as shipped (Unsloth's dense half): its codes and scales regrouped into the planes, the
+            // same values (q6.rs from_q6k), independent of LUMA_DENSE_Q6
+            let (rows, k) = (w.rows, w.cols);
+            let (mut lo, mut hi, mut sc, mut d) = (vec![0u8; rows * k / 2], vec![0u8; rows * k / 4], vec![0i8; rows * k / 16], vec![0u16; rows * k / 256]);
+            use rayon::prelude::*;
+            lo.par_chunks_mut(k / 2).zip(hi.par_chunks_mut(k / 4)).zip(sc.par_chunks_mut(k / 16)).zip(d.par_chunks_mut(k / 256)).enumerate().for_each(|(r, (((lo, hi), sc), d))| {
+                crate::q6::from_q6k(w.row(r), lo, hi, sc, d);
+            });
+            return Ok(DMat { buf: g.upload(&lo)?, scale: None, ty: w.ty, rows, cols: k, act_fp8: w.act_fp8, q8r: false, q6: Some((g.upload(&hi)?, g.upload(&sc)?, g.upload(&d)?)), m1: None });
+        }
+        if w.ty == GType::Q8_0 {
+            let (qs, d) = repack_q8(w.bytes(), w.rows, w.cols);
+            return Ok(DMat { buf: g.upload(&qs)?, scale: Some(g.upload(&d)?), ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: true, q6: None, m1: None });
+        }
+        let scale = if w.scale_bytes().is_empty() { None } else { Some(g.upload(w.scale_bytes())?) };
+        Ok(DMat { buf: g.upload(w.bytes())?, scale, ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: false, q6: None, m1: None })
+    }
+
+    fn opt(&self, w: &Option<Mat>) -> Result<Option<DMat>> {
+        w.as_ref().map(|w| self.mat(w)).transpose()
+    }
+
+    /// [from lxe/dsx cf73b39] an F16 Engram projection goes up as FP8 + 32x32 E8M0 scales (the
+    /// checkpoint's layout; LUMA_ENGRAM_FP8=0: F16 as shipped) when that conversion is exact (the F16 came from that
+    /// FP8): half the VRAM (~315 MB per projection) and bytes per decode GEMV, the same values (gemv_fp8b32_o is
+    /// gemv_f16's arithmetic; prefill's dequant_f16 / dequant_i8_rows see the same floats)
+    fn engram(&self, l: &crate::model::Layer) -> Result<Option<DMat>> {
+        let (g, Some(w), None) = (self.g, &l.engram_kv, self.part) else { return Ok(None) };
+        if std::env::var("LUMA_ENGRAM_FP8").map_or(true, |v| v != "0") && w.ty == GType::F16 && !w.act_fp8 && w.rows >= 2048 {
+            let h: &[half::f16] = unsafe { std::slice::from_raw_parts(w.bytes().as_ptr().cast(), w.rows * w.cols) };
+            if let Some((q, sc)) = crate::numerics::f16_to_fp8b32(h, w.rows, w.cols) {
+                return Ok(Some(DMat { buf: g.upload(&q)?, scale: Some(g.upload(&sc)?), ty: GType::Fp8B32, rows: w.rows, cols: w.cols, act_fp8: false, q8r: false, q6: None, m1: None }));
+            }
+            eprintln!("engram: {} is not exactly FP8, kept F16", w.name);
+        }
+        self.mat(w).map(Some)
+    }
+
+    fn vector(&self, v: &Option<Vec<f32>>) -> Result<Option<Buf>> {
+        v.as_ref().map(|v| f32buf(self.g, v)).transpose()
+    }
+
+    /// (the hc fn matrices are F16 in the GGUF; the reference keeps them as f32 copies of those f16 values)
+    fn f32mat(&self, v: &[f32], rows: usize) -> Result<DMat> {
+        Ok(DMat { buf: self.g.upload(v)?, scale: None, ty: GType::F32, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None, m1: None })
+    }
+
+    fn bf16mat(&self, v: &[f32], rows: usize) -> Result<DMat> {
+        let h: Vec<half::bf16> = v.iter().map(|&x| half::bf16::from_f32(x)).collect();
+        debug_assert!(v.iter().zip(&h).all(|(a, b)| b.to_f32() == *a), "router weights are not exact bf16");
+        Ok(DMat { buf: self.g.upload(&h)?, scale: None, ty: GType::BF16, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None, m1: None })
+    }
+
+    /// Layer `l`, its caches last
+    fn layer(&self, l: &crate::model::Layer, caches: impl FnOnce() -> Result<Caches>) -> Result<DLayer> {
+        let (g, c) = (self.g, self.c);
+        let mut kv;
+        Ok(DLayer {
+            q_a: self.mat(&l.q_a)?,
+            q_a_norm: f32buf(g, &l.q_a_norm)?,
+            q_b: self.mat(&l.q_b)?,
+            kv: self.mat(&l.kv)?,
+            kv_norm: f32buf(g, &l.kv_norm)?,
+            o_a: self.mat(&l.o_a)?,
+            o_b: self.mat(&l.o_b)?,
+            sinks: f32buf(g, &l.sinks)?,
+            attn_norm: f32buf(g, &l.attn_norm)?,
+            ffn_norm: f32buf(g, &l.ffn_norm)?,
+            comp_kv: self.opt(&l.comp_kv)?,
+            comp_gate: self.opt(&l.comp_gate)?,
+            comp_norm: self.vector(&l.comp_norm)?,
+            idx_q_b: self.opt(&l.idx_q_b)?,
+            idx_proj: self.opt(&l.idx_proj)?,
+            idx_k: self.opt(&l.idx_k)?,
+            idx_k_norm: self.vector(&l.idx_k_norm)?,
+            // the hc fn matrices are F16 in the GGUF; the reference keeps them as f32 copies of those f16 values
+            hc_attn: (self.f32mat(&l.hc_attn_fn.read(), 24)?, f32buf(g, &l.hc_attn_scale)?, f32buf(g, &l.hc_attn_base)?),
+            hc_ffn: (self.f32mat(&l.hc_ffn_fn.read(), 24)?, f32buf(g, &l.hc_ffn_scale)?, f32buf(g, &l.hc_ffn_base)?),
+            gate_w: self.bf16mat(&l.gate_w.read(), c.n_experts)?,
+            gate_bias: f32buf(g, &l.gate_bias)?,
+            gate_bias_vl: l.gate_bias_vl.as_ref().map(|b| f32buf(g, b)).transpose()?,
+            sh_gate: self.mat(&l.sh_gate)?,
+            sh_up: self.mat(&l.sh_up)?,
+            sh_down: self.mat(&l.sh_down)?,
+            engram_kv: self.engram(l)?,
+            engram_qk: self.vector(&l.engram_qk)?,
+            // (fields are evaluated in this order: the caches' memory comes behind the weights')
+            window: {
+                let k = caches()?;
+                kv = Some((k.comp_cache, k.idx_codes, k.comp_state));
+                k.window
+            },
+            comp_cache: kv.as_mut().and_then(|k| k.0.take()),
+            idx_codes: kv.as_mut().and_then(|k| k.1.take()),
+            comp_state: kv.as_mut().and_then(|k| k.2.take()),
+            n_comp: 0,
+            n_idx: 0,
+        })
+    }
+}
+
 impl<'m> GpuModel<'m> {
     pub fn new(m: &'m Model, ordinal: i32, max_ctx: usize) -> Result<GpuModel<'m>> {
         Self::with_placement(m, ordinal, max_ctx, Placement { gpu0_gb: 0.0, gpu1_gb: 0.0, arena_gb: 0.0, prefill_chunk: 0, rank: None, slots: 1 })
@@ -1242,9 +1403,7 @@ impl<'m> GpuModel<'m> {
         for &n in KERNELS {
             k.insert(n, g.kernel(n)?);
         }
-        for kn in ["m1f_gemv_rows_12", "m1f_gemv_rows_12_t2", "m1f_gemv_rows_12_t2_ef", "m1f_gemv_rows_12_t3", "m1f_gemv_rows_12_t3_ef", "m1f_gemv_rows_12_t4", "m1f_gemv_rows_12_t4_ef", "sparse_attn_tile", "sparse_attn_tile_rows"] {
-            g.set_smem(k[kn], 96 * 1024)?;
-        }
+        set_row_smem(&g, &k)?;
         let mut vlog = VramLog::new(&g)?;
         let c = &m.cfg;
         // router_topk_warp: 16 experts per lane (sc[512]), one pick per lane; [t][top_k] picks and weights at +0 / +256
@@ -1258,70 +1417,7 @@ impl<'m> GpuModel<'m> {
             c.engram_layers
         );
         anyhow::ensure!(MAXT * c.top_k * 4 <= (WTS - SEL).min(PRED - WTS).min(256), "top-{} picks of {MAXT} tokens overflow the exchange", c.top_k);
-        // the Q8_0 dense half requantized to 6 bits by default (LUMA_DENSE_Q6=0: Q8 as shipped): ~1.5 GB of
-        // VRAM back for ~145 more experts and fewer bytes per GEMV; 2026-10-18: decode +4-14%, held-out KL 0.4595 -> 0.4664
-        let dense_q6 = std::env::var("LUMA_DENSE_Q6").map_or(true, |v| v != "0");
-        let up = |w: &Mat| -> Result<DMat> {
-            if let (Some(st), Some(keys)) = (&exl3, exl3_dense_keys(&w.name)) {
-                return up_m1(&g, st, &keys, w);
-            }
-            if w.ty == GType::Q8_0 && dense_q6 && w.cols % 256 == 0 {
-                // decode the Q8_0 rows, requantize to 6 bits (ggml's Q6_K algorithm), upload as planes
-                let (rows, k) = (w.rows, w.cols);
-                let (mut lo, mut hi, mut sc, mut d) = (vec![0u8; rows * k / 2], vec![0u8; rows * k / 4], vec![0i8; rows * k / 16], vec![0u16; rows * k / 256]);
-                use rayon::prelude::*;
-                lo.par_chunks_mut(k / 2).zip(hi.par_chunks_mut(k / 4)).zip(sc.par_chunks_mut(k / 16)).zip(d.par_chunks_mut(k / 256)).enumerate().for_each(|(r, (((lo, hi), sc), d))| {
-                    let mut x = vec![0f32; k];
-                    w.dequant(r, &mut x);
-                    crate::q6::quantize_row(&x, lo, hi, sc, d);
-                });
-                return Ok(DMat { buf: g.upload(&lo)?, scale: None, ty: w.ty, rows, cols: k, act_fp8: w.act_fp8, q8r: false, q6: Some((g.upload(&hi)?, g.upload(&sc)?, g.upload(&d)?)), m1: None });
-            }
-            if w.ty == GType::Q6K {
-                // Q6_K as shipped (Unsloth's dense half): its codes and scales regrouped into the planes, the
-                // same values (q6.rs from_q6k), independent of LUMA_DENSE_Q6
-                let (rows, k) = (w.rows, w.cols);
-                let (mut lo, mut hi, mut sc, mut d) = (vec![0u8; rows * k / 2], vec![0u8; rows * k / 4], vec![0i8; rows * k / 16], vec![0u16; rows * k / 256]);
-                use rayon::prelude::*;
-                lo.par_chunks_mut(k / 2).zip(hi.par_chunks_mut(k / 4)).zip(sc.par_chunks_mut(k / 16)).zip(d.par_chunks_mut(k / 256)).enumerate().for_each(|(r, (((lo, hi), sc), d))| {
-                    crate::q6::from_q6k(w.row(r), lo, hi, sc, d);
-                });
-                return Ok(DMat { buf: g.upload(&lo)?, scale: None, ty: w.ty, rows, cols: k, act_fp8: w.act_fp8, q8r: false, q6: Some((g.upload(&hi)?, g.upload(&sc)?, g.upload(&d)?)), m1: None });
-            }
-            if w.ty == GType::Q8_0 {
-                let (qs, d) = repack_q8(w.bytes(), w.rows, w.cols);
-                return Ok(DMat { buf: g.upload(&qs)?, scale: Some(g.upload(&d)?), ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: true, q6: None, m1: None });
-            }
-            let scale = if w.scale_bytes().is_empty() { None } else { Some(g.upload(w.scale_bytes())?) };
-            Ok(DMat { buf: g.upload(w.bytes())?, scale, ty: w.ty, rows: w.rows, cols: w.cols, act_fp8: w.act_fp8, q8r: false, q6: None, m1: None })
-        };
-        let upo = |w: &Option<Mat>| -> Result<Option<DMat>> { w.as_ref().map(up).transpose() };
-        // [from lxe/dsx cf73b39] an F16 Engram projection goes up as FP8 + 32x32 E8M0 scales (the
-        // checkpoint's layout; LUMA_ENGRAM_FP8=0: F16 as shipped) when that conversion is exact (the F16 came from that
-        // FP8): half the VRAM (~315 MB per projection) and bytes per decode GEMV, the same values (gemv_fp8b32_o is
-        // gemv_f16's arithmetic; prefill's dequant_f16 / dequant_i8_rows see the same floats)
-        let engram_fp8 = std::env::var("LUMA_ENGRAM_FP8").map_or(true, |v| v != "0");
-        let up_engram = |w: &Option<Mat>| -> Result<Option<DMat>> {
-            let Some(w) = w else { return Ok(None) };
-            if engram_fp8 && w.ty == GType::F16 && !w.act_fp8 && w.rows >= 2048 {
-                let h: &[half::f16] = unsafe { std::slice::from_raw_parts(w.bytes().as_ptr().cast(), w.rows * w.cols) };
-                if let Some((q, sc)) = crate::numerics::f16_to_fp8b32(h, w.rows, w.cols) {
-                    return Ok(Some(DMat { buf: g.upload(&q)?, scale: Some(g.upload(&sc)?), ty: GType::Fp8B32, rows: w.rows, cols: w.cols, act_fp8: false, q8r: false, q6: None, m1: None }));
-                }
-                eprintln!("engram: {} is not exactly FP8, kept F16", w.name);
-            }
-            up(w).map(Some)
-        };
-        let upv = |v: &Option<Vec<f32>>| -> Result<Option<Buf>> { v.as_ref().map(|v| f32buf(&g, v)).transpose() };
-        let f32mat = |v: &[f32], rows: usize| -> Result<DMat> {
-            Ok(DMat { buf: g.upload(v)?, scale: None, ty: GType::F32, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None, m1: None })
-        };
-        let bf16mat = |v: &[f32], rows: usize| -> Result<DMat> {
-            let h: Vec<half::bf16> = v.iter().map(|&x| half::bf16::from_f32(x)).collect();
-            debug_assert!(v.iter().zip(&h).all(|(a, b)| b.to_f32() == *a), "router weights are not exact bf16");
-            Ok(DMat { buf: g.upload(&h)?, scale: None, ty: GType::BF16, rows, cols: v.len() / rows, act_fp8: false, q8r: false, q6: None, m1: None })
-        };
-        let f16mat = f32mat; // hc fn matrices: kept f32 (exact for both F16 GGUF and F32 checkpoint values)
+        let up = Upload::new(&g, exl3.as_ref(), None, c)?;
         let elastic_kv_on = std::env::var("LUMA_KV_ELASTIC").is_ok_and(|v| v == "1")
             && pl.slots <= 1
             && std::env::var("LUMA_LEND").is_ok_and(|v| !v.is_empty() && v != "0")
@@ -1330,35 +1426,7 @@ impl<'m> GpuModel<'m> {
         let mut elastic_kv_vms: Vec<KvVmBuf> = vec![];
         let mut layers = vec![];
         for l in &m.layers {
-            layers.push(DLayer {
-                q_a: up(&l.q_a)?,
-                q_a_norm: f32buf(&g, &l.q_a_norm)?,
-                q_b: up(&l.q_b)?,
-                kv: up(&l.kv)?,
-                kv_norm: f32buf(&g, &l.kv_norm)?,
-                o_a: up(&l.o_a)?,
-                o_b: up(&l.o_b)?,
-                sinks: f32buf(&g, &l.sinks)?,
-                attn_norm: f32buf(&g, &l.attn_norm)?,
-                ffn_norm: f32buf(&g, &l.ffn_norm)?,
-                comp_kv: upo(&l.comp_kv)?,
-                comp_gate: upo(&l.comp_gate)?,
-                comp_norm: upv(&l.comp_norm)?,
-                idx_q_b: upo(&l.idx_q_b)?,
-                idx_proj: upo(&l.idx_proj)?,
-                idx_k: upo(&l.idx_k)?,
-                idx_k_norm: upv(&l.idx_k_norm)?,
-                // the hc fn matrices are F16 in the GGUF; the reference keeps them as f32 copies of those f16 values
-                hc_attn: (f16mat(&l.hc_attn_fn.read(), 24)?, f32buf(&g, &l.hc_attn_scale)?, f32buf(&g, &l.hc_attn_base)?),
-                hc_ffn: (f16mat(&l.hc_ffn_fn.read(), 24)?, f32buf(&g, &l.hc_ffn_scale)?, f32buf(&g, &l.hc_ffn_base)?),
-                gate_w: bf16mat(&l.gate_w.read(), c.n_experts)?,
-                gate_bias: f32buf(&g, &l.gate_bias)?,
-                gate_bias_vl: l.gate_bias_vl.as_ref().map(|b| f32buf(&g, b)).transpose()?,
-                sh_gate: up(&l.sh_gate)?,
-                sh_up: up(&l.sh_up)?,
-                sh_down: up(&l.sh_down)?,
-                engram_kv: up_engram(&l.engram_kv)?,
-                engram_qk: upv(&l.engram_qk)?,
+            layers.push(up.layer(l, || Ok(Caches {
                 // slot 0's caches (`Caches` builds the other slots' with the same helpers)
                 window: Caches::window(&g, m)?,
                 comp_cache: if elastic_kv_on && c.kv_sources.contains(&l.id) {
@@ -1390,7 +1458,7 @@ impl<'m> GpuModel<'m> {
                 comp_state: Caches::comp_state(&g, m, l)?,
                 n_comp: 0,
                 n_idx: 0,
-            });
+            }))?);
         }
         // LUMA_KV_ELASTIC: reserve all physical KV granules upfront so VRAM accounting and full max_ctx headroom are invariant
         let mut elastic_kv_pool: Vec<crate::gpu::VmGranule> = vec![];
@@ -1419,7 +1487,7 @@ impl<'m> GpuModel<'m> {
             vlog.stage(&g, "layers (rest: attention / shared expert / router / hc weights)", &parts)?;
         }
         let ablate = load_ablate(&g, c)?;
-        let (head, out_norm, freqs) = (up(&m.head)?, f32buf(&g, &m.out_norm)?, (f32buf(&g, &m.ropes.0.freqs)?, f32buf(&g, &m.ropes.1.freqs)?));
+        let (head, out_norm, freqs) = (up.mat(&m.head)?, f32buf(&g, &m.out_norm)?, (f32buf(&g, &m.ropes.0.freqs)?, f32buf(&g, &m.ropes.1.freqs)?));
         let m1s = if exl3.is_some() { (0..2).map(|_| Ok((g.alloc(M1_PART)?, g.upload(&vec![0u32; M1_CNT])?))).collect::<Result<Vec<_>>>()? } else { vec![] };
         vlog.stage(&g, "head, out_norm, rope", &[])?;
         // slot 0's step buffers and staging (a server slot's, `Lane::new`)
@@ -1549,6 +1617,7 @@ impl<'m> GpuModel<'m> {
             g1: None,
             exp1: None,
             more: vec![],
+            split: None,
             g1_split_layer: false,
             g1_spin: None,
             g1_fetch: None,
@@ -1570,6 +1639,7 @@ impl<'m> GpuModel<'m> {
             la_pred: None,
             l0p: None,
             l2pf_ld: None,
+            ds_bg: None,
             sh_stream: None,
             ablate_on: true,
             prof: std::env::var_os("LUMA_PROF").map(|_| Default::default()),
@@ -1674,6 +1744,9 @@ impl<'m> GpuModel<'m> {
             if let Some(dir) = std::env::var_os("LUMA_DSPARK").filter(|d| !d.is_empty() && gm.pass.is_some()) {
                 gm.ds = Some(dspark::Dspark::load(&gm.g, c, std::path::Path::new(&dir), |t, x| gm.m.embed.dequant(t, x))?);
             }
+            if gm.ds.is_some() && gm.l2pf_ld.is_none() {
+                gm.ds_bg = Some((gm.g.event()?, gm.g.bg_stream()?));
+            }
             vlog.stage(&gm.g, "several-token passes", &[])?;
         }
         // the other server decode slots, also before the experts take the rest of VRAM
@@ -1692,12 +1765,6 @@ impl<'m> GpuModel<'m> {
             }
         }
         vlog.stage(&gm.g, "other server slots", &[])?;
-        let gpu0_bytes = if pl.gpu0_gb < 0.0 {
-            let (free, _) = gm.g.mem_info()?;
-            free.saturating_sub((-pl.gpu0_gb * 1e9) as usize)
-        } else {
-            (pl.gpu0_gb * 1e9) as usize
-        };
         // GPU1 and the expert GPUs past it: contexts, kept across the placement so each one's module is only loaded once
         let mut xgs: std::collections::VecDeque<Gpu> = Default::default();
         if pl.gpu1_gb != 0.0 {
@@ -1705,6 +1772,18 @@ impl<'m> GpuModel<'m> {
                 xgs.push_back(Gpu::new(ordinal + i as i32)?);
             }
         }
+        if shard::split_on() && !xgs.is_empty() {
+            let st = exl3.as_ref().filter(|_| gm.pass.is_some());
+            anyhow::ensure!(st.is_some() && gm.la2.is_none() && gm.l0p.is_none(), "LUMA_SPLIT needs what passes of several tokens need (an EXL3 6-bit dense half, LUMA_DRAFT), and no LUMA_LOOKAHEAD2 or LUMA_L0_PRED");
+            gm.split = Some(shard::Shards::load(&gm.g, &xgs.iter().collect::<Vec<_>>(), m, st.unwrap(), max_ctx)?);
+            vlog.stage(&gm.g, "split dense half, this GPU's part", &[])?;
+        }
+        let gpu0_bytes = if pl.gpu0_gb < 0.0 {
+            let (free, _) = gm.g.mem_info()?;
+            free.saturating_sub((-pl.gpu0_gb * 1e9) as usize)
+        } else {
+            (pl.gpu0_gb * 1e9) as usize
+        };
         let xg_budget = |g1: &Gpu| -> Result<usize> {
             if pl.gpu1_gb >= 0.0 {
                 return Ok((pl.gpu1_gb * 1e9) as usize);
@@ -2127,6 +2206,11 @@ impl<'m> GpuModel<'m> {
             for x in &mut gm.more {
                 x.dev = xch.buf.dev_ptr(&x.g)?;
             }
+            if let Some(mut s) = gm.split.take() {
+                anyhow::ensure!(gm.exp0.is_some() && gm.n_xg() == s.cards.len(), "LUMA_SPLIT: a GPU without experts");
+                s.connect(&xch, &std::iter::once(&gm.g).chain((0..gm.n_xg()).map(|i| gm.xg(i).g)).collect::<Vec<_>>())?;
+                gm.split = Some(s);
+            }
             for (ln, x) in gm.lanes.iter_mut().skip(1).zip(&xchs[1..]) {
                 let ln = ln.as_mut().expect("slot state");
                 (ln.xch_dev, ln.xch) = ((x.buf.dev_ptr(&gm.g)?, 0), Some(x.clone()));
@@ -2172,6 +2256,7 @@ impl<'m> GpuModel<'m> {
                 eprintln!("warning: LUMA_LOOKAHEAD_P not loaded: the decode lookahead runs with one slot and LUMA_LOOKAHEAD on (--slots {})", pl.slots);
             }
         }
+        anyhow::ensure!(gm.split.is_none() || gm.worker.is_some() && gm.bonus.is_none(), "LUMA_SPLIT needs the CPU expert worker, and no LUMA_ROUTE_BIAS");
         anyhow::ensure!(gm.more.is_empty() || gm.worker.is_some(), "LUMA_GPUS above 2 needs the CPU expert worker (GGUF model, no LUMA_SYNC_MOE)");
         anyhow::ensure!(pl.slots <= 1 || gm.worker.is_some(), "--slots above 1 needs the CPU expert worker (GGUF model, no LUMA_SYNC_MOE)");
         // prefill's helper threads made now, not inside the first prompt's time to first token (made
@@ -3301,19 +3386,9 @@ impl<'m> GpuModel<'m> {
         self.g.launch(self.k["sparse_attn_merge"], (t as u32, nh as u32, 1), 256, 0, &[Arg::P(self.attn_part.ptr), Arg::I(s as i32), Arg::P(sinks), Arg::P(o), Arg::I(nh as i32), Arg::I(hd as i32)])
     }
 
-    /// `sparse_attn_small`'s split-K partials into attn_part; the number of splits. A pass has
-    /// extra window rows in `new_rows`, addressed by indices starting at `w`.
     #[allow(clippy::too_many_arguments)]
     fn sparse_attn_tiles(&self, t: usize, q: u64, win: u64, win_idx: u64, w: usize, comp: u64, comp_idx: u64, k: usize, new_rows: u64) -> Result<usize> {
-        let c = &self.m.cfg;
-        let (nh, hd) = (c.n_heads, c.head_dim);
-        let scale = 1.0 / (hd as f32).sqrt();
-        let s = (w + k).div_ceil(32);
-        anyhow::ensure!(s <= ATTN_SPLITS, "attention over {} rows: more than {ATTN_SPLITS} tiles", w + k);
-        let args = [Arg::P(q), Arg::P(win), Arg::P(win_idx), Arg::I(w as i32), Arg::P(comp), Arg::P(comp_idx), Arg::I(k as i32), Arg::P(self.attn_part.ptr), Arg::I(nh as i32), Arg::I(hd as i32), Arg::F(scale), Arg::P(new_rows)];
-        let (kn, heads) = if t == 1 { ("sparse_attn_tile", 8) } else { ("sparse_attn_tile_rows", 16) };
-        self.g.launch(self.k[kn], (t as u32, (nh / heads) as u32, s as u32), 32 * heads as u32, (33280 + 2048 * heads) as u32, &args)?;
-        Ok(s)
+        self.kit().sparse_attn_tiles(self.attn_part.ptr, self.m.cfg.n_heads, t, q, win, win_idx, w, comp, comp_idx, k, new_rows)
     }
 
     /// LUMA_PROF=host: add host time since `t0` under `name`
@@ -3354,7 +3429,10 @@ impl<'m> GpuModel<'m> {
         // (from, to, name) inside stage 0; attention parts split encoder (0-19) / decoder
         const SUB: [(usize, usize, &str); 8] = [(0, 8, "0a engram"), (8, 9, "0b hc+norm"), (9, 11, "0c q"), (11, 12, "0d kv"), (12, 13, "0e compress+indexer"), (13, 14, "0f sparse_attn"), (14, 10, "0g o proj"), (10, 1, "0h hc post/pre+norm")];
         let mut acc = std::collections::BTreeMap::new();
-        for li in 0..self.m.cfg.n_layers {
+        if self.split.is_some() {
+            self.split_evprof(&mut acc)?;
+        }
+        for li in 0..if self.split.is_some() { 0 } else { self.m.cfg.n_layers } {
             for &(a, b, name) in &SUB {
                 let v = self.g.elapsed_ms(self.ev0[li * EV_N + a], self.ev0[li * EV_N + b])? as f64;
                 *acc.entry(name).or_insert(0f64) += v;
@@ -3374,7 +3452,7 @@ impl<'m> GpuModel<'m> {
                 *acc.entry("7 combine -> next layer").or_insert(0f64) += self.g.elapsed_ms(self.ev0[li * EV_N + 7], self.ev0[(li + 1) * EV_N])? as f64;
             }
         }
-        for x in (0..self.n_xg()).map(|i| (i, self.xg(i))) {
+        for x in (0..if self.split.is_some() { 0 } else { self.n_xg() }).map(|i| (i, self.xg(i))) {
             let (work, wait) = [("gpu1: experts", "gpu1: experts -> next route"), ("gpu2: experts", "gpu2: experts -> next route"), ("gpu3: experts", "gpu3: experts -> next route")][x.0];
             for li in 0..self.m.cfg.n_layers {
                 *acc.entry(work).or_insert(0f64) += x.1.g.elapsed_ms(x.1.ev[li * 2], x.1.ev[li * 2 + 1])? as f64;
@@ -3480,154 +3558,17 @@ impl<'m> GpuModel<'m> {
     /// `gemv_rows_t` on the main or (`side`) the side stream
     #[allow(clippy::too_many_arguments)]
     fn gemv_rows_on(&self, side: bool, w: &DMat, r0: usize, n: usize, x: u64, y: u64, t: usize) -> Result<()> {
-        if let Some(m1) = &w.m1 {
-            anyhow::ensure!(r0 == 0 && n == w.rows && m1.batch == 1 && !side, "EXL3 dense: whole single matrices on main / aux only (rows {r0}+{n} of {})", w.rows);
-            if t > 1 {
-                return self.m1_gemv_rows(w.buf.ptr, m1, 1, 0, x, m1.k, 0, y, m1.n, 0, t, false);
-            }
-            return self.m1_gemv(w, m1, 1, 0, x, 0, y, false);
-        }
-        let launch = |k: Kernel, grid: (u32, u32, u32), block: u32, args: &[Arg]| if side { self.g.launch_side(k, grid, block, 0, args) } else { self.g.launch(k, grid, block, 0, args) };
-        if let Some((hi, sc, d)) = &w.q6 {
-            let k = w.cols;
-            let sk = n < 2048;
-            let (lo, hi, sc, d) = (w.buf.ptr + (r0 * k / 2) as u64, hi.ptr + (r0 * k / 4) as u64, sc.ptr + (r0 * k / 16) as u64, d.ptr + (r0 * k / 256 * 2) as u64);
-            // below 2K rows one block per row (split k), as for Q8; else 4 warps of 2 rows
-            let grid = ((n as u32).div_ceil(if sk { 1 } else { 8 }), 1, 1);
-            if t == 1 {
-                // one token: the T = 1 kernels (fewer registers, same arithmetic)
-                let kn = if sk { "gemv_q6p_sk1" } else { "gemv_q6p1" };
-                return launch(self.k[kn], grid, 128, &[Arg::P(lo), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(k as i32), Arg::P(hi), Arg::P(sc), Arg::P(d)]);
-            }
-            return launch(
-                self.k[if sk { "gemv_q6p_sk" } else { "gemv_q6p" }],
-                grid,
-                128,
-                &[Arg::P(lo), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(k as i32), Arg::I(t as i32), Arg::I(k as i32), Arg::I(n as i32), Arg::P(hi), Arg::P(sc), Arg::P(d)],
-            );
-        }
-        let kname = match w.ty {
-            GType::Q8_0 if w.q8r => "gemv_q8r",
-            GType::Q8_0 => "gemv_q8_0",
-            GType::F16 => "gemv_f16",
-            GType::BF16 => "gemv_bf16",
-            GType::F32 => "gemv_f32",
-            // [from lxe/dsx 75581c5] converted from an F16 copy (the Engram projections; checkpoint FP8
-            // quantizes activations): gemv_f16's exact arithmetic (bit-identical to the F16 path, which takes its
-            // 4-rows-per-block kernel from 2048 rows up)
-            GType::Fp8B32 if !w.act_fp8 => {
-                anyhow::ensure!(n >= 2048, "gemv_fp8b32_o: {n} rows (gemv_f16 would split k below 2048)");
-                "gemv_fp8b32_o"
-            }
-            GType::Fp8B32 => "gemv_fp8b32",
-            GType::Q2_0 => "gemv_q2_0",
-            GType::Ptq1_0 => "gemv_ptq1_0",
-            GType::Q2K => "gemv_q2_k",
-            GType::Iq3Xxs => "gemv_iq3_xxs",
-            GType::Iq4Nl => "gemv_iq4_nl",
-            GType::Iq4Xs => "gemv_iq4_xs",
-            GType::Q3K => "gemv_q3_k",
-            GType::Q5K => "gemv_q5_k",
-            t => bail!("no GPU gemv for {t:?}"),
-        };
-        let (wp, sp, _) = w.ptrs(r0);
-        let x = if w.act_fp8 {
-            // actq is main-stream scratch
-            anyhow::ensure!(!side && !self.g.on_aux(), "FP8-activation gemv off the main stream");
-            self.g.launch(self.k["fake_fp8_copy"], ((((t * w.cols) / 32) as u32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(x), Arg::P(self.actq.ptr), Arg::I((t * w.cols) as i32)])?;
-            self.actq.ptr
-        } else {
-            x
-        };
-        let cols = w.cols as i32;
-        // few rows: one block per row with the warps splitting k (measured faster below ~2K rows)
-        let sk = n < 2048 && matches!(kname, "gemv_q8r" | "gemv_f16" | "gemv_bf16" | "gemv_f32");
-        let kname = if sk { match kname { "gemv_q8r" => "gemv_q8r_sk", "gemv_f16" => "gemv_f16_sk", "gemv_bf16" => "gemv_bf16_sk", _ => "gemv_f32_sk" } } else { kname };
-        let per_block = if sk { 1 } else if kname == "gemv_q8r4" { 16 } else { 4 };
-        // one token: the T = 1 kernels (fewer registers, same arithmetic)
-        let kname = match kname {
-            "gemv_f16" if t == 1 => "gemv_f16_1",
-            "gemv_fp8b32_o" if t == 1 => "gemv_fp8b32_o1",
-            "gemv_f16_sk" if t == 1 => "gemv_f16_sk1",
-            "gemv_bf16_sk" if t == 1 => "gemv_bf16_sk1",
-            // (one warp per row: measured slower than gemv_q8r for o_b's 8192 inputs, faster up to 5120)
-            "gemv_q8r" if t == 1 && cols <= 5120 => "gemv_q8r1",
-            "gemv_q8r_sk" if t == 1 => "gemv_q8r_sk1",
-            _ => kname,
-        };
-        launch(
-            self.k[kname],
-            ((n as u32).div_ceil(per_block), 1, 1),
-            128,
-            &[Arg::P(wp), Arg::P(x), Arg::P(y), Arg::I(n as i32), Arg::I(cols), Arg::I(t as i32), Arg::I(cols), Arg::I(n as i32), Arg::P(sp)],
-        )
+        self.kit().gemv_rows_on(side, w, r0, n, x, y, t)
     }
 
-    /// EXL3 dense, one token: y [batch][n] = matrix b on x + b * xstride (f32 elements), b < batch, in one
-    /// launch (m1f_gemv_12): matrix b at w.buf + b * stride, or `w1` (a second DMat's buffer) for b = 1 when nonzero;
-    /// `round`: bf16-rounded outputs (wo_a's)
     #[allow(clippy::too_many_arguments)]
     fn m1_gemv(&self, w: &DMat, m1: &M1Dense, batch: usize, w1: u64, x: u64, xstride: usize, y: u64, round: bool) -> Result<()> {
-        let (s, groups) = (m1.splits(batch), m1.k / 256);
-        let (part, cnt) = &self.m1s[self.g.on_aux() as usize];
-        anyhow::ensure!(batch * s * m1.n * 4 <= M1_PART && batch * m1.n / 128 <= M1_CNT, "EXL3 dense scratch: {batch} x {s} x {}", m1.n);
-        let smem = (4 * 256 * groups.div_ceil(s)) as u32;
-        let grid = ((s * m1.n / 128) as u32, batch as u32, 1);
-        let args = [
-            Arg::P(w.buf.ptr),
-            Arg::P(m1.stride() as u64),
-            Arg::P(w1),
-            Arg::P(x),
-            Arg::I(xstride as i32),
-            Arg::P(y),
-            Arg::I(m1.k as i32),
-            Arg::I(m1.n as i32),
-            Arg::I(s as i32),
-            Arg::P(part.ptr),
-            Arg::P(cnt.ptr),
-            Arg::I(round as i32),
-        ];
-        // LUMA_OLD_M1F=1: the unpipelined kernel; LUMA_M1F_EF=0 disables sm_100+ L2::evict_first (m1f_gemv_12_ef)
-        static OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUMA_OLD_M1F").is_some());
-        static EF_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_M1F_EF").is_ok_and(|v| v == "0"));
-        let kn = match (m1.k2, *OLD, self.g.arch >= 100 && *EF_ENV) {
-            (10, _, true) => "m1f_gemv_10_ef",
-            (10, _, false) => "m1f_gemv_10",
-            (12, true, _) => "m1f_gemv_12_old",
-            (12, false, true) => "m1f_gemv_12_ef",
-            (12, false, false) => "m1f_gemv_12",
-            _ => unreachable!("m1_gemv: unsupported dense k2={}", m1.k2),
-        };
-        self.g.launch(self.k[kn], grid, 128, smem, &args)
+        self.kit().m1_gemv(w, m1, batch, w1, x, xstride, y, round)
     }
 
-    /// `m1_gemv` on `t` (<= PASS_T) input rows at once (m1f_gemv_rows_12): each weight is decoded once; each row's output
-    /// equals `m1_gemv` on that row (the same splits, the same sums in the same order). Row r of matrix b: input at
-    /// x + b * xbstride + r * ldx, output at y + b * ybstride + r * ldy (f32 elements)
-    #[allow(clippy::too_many_arguments)]
-    fn m1_gemv_rows(&self, wbase: u64, m1: &M1Dense, batch: usize, w1: u64, x: u64, ldx: usize, xbstride: usize, y: u64, ldy: usize, ybstride: usize, t: usize, round: bool) -> Result<()> {
-        let Some((part, cnt)) = self.m1r.as_ref().map(|r| &r[self.g.on_aux() as usize]) else { bail!("EXL3 dense rows: no scratch") };
-        let (s, groups) = (m1.splits(batch), m1.k / 256);
-        anyhow::ensure!((1..=PASS_T).contains(&t) && m1.k2 == 12 && batch * s * t * m1.n * 4 <= part.bytes && batch * m1.n / 128 <= M1_CNT, "EXL3 dense rows: {batch} x {s} x {t} x {}, K2 {}", m1.n, m1.k2);
-        let smem = (t * 4 * 256 * groups.div_ceil(s)) as u32;
-        let i = |v: usize| Arg::I(v as i32);
-        let args = [Arg::P(wbase), Arg::P(m1.stride() as u64), Arg::P(w1), Arg::P(x), i(ldx), i(xbstride), Arg::P(y), i(ldy), i(ybstride), i(m1.k), i(m1.n), i(s), i(t), Arg::P(part.ptr), Arg::P(cnt.ptr), Arg::I(round as i32)];
-        static OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LUMA_OLD_M1F").is_some());
-        static EF_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_M1F_EF").is_ok_and(|v| v == "0"));
-        let kn = if *OLD {
-            "m1f_gemv_rows_12"
-        } else {
-            match (t, self.g.arch >= 100 && *EF_ENV) {
-                (2, true) => "m1f_gemv_rows_12_t2_ef",
-                (2, false) => "m1f_gemv_rows_12_t2",
-                (3, true) => "m1f_gemv_rows_12_t3_ef",
-                (3, false) => "m1f_gemv_rows_12_t3",
-                (4, true) => "m1f_gemv_rows_12_t4_ef",
-                (4, false) => "m1f_gemv_rows_12_t4",
-                _ => "m1f_gemv_rows_12",
-            }
-        };
-        self.g.launch(self.k[kn], ((s * m1.n / 128) as u32, batch as u32, 1), 128, smem, &args)
+    /// this GPU's kernels and GEMV scratch (rows.rs)
+    fn kit(&self) -> rows::Kit<'_> {
+        rows::Kit { g: &self.g, k: &self.k, c: &self.m.cfg, m1s: &self.m1s, m1r: self.m1r.as_ref(), actq: self.actq.ptr }
     }
 
     /// LUMA_SH_STREAM: run layer `li`'s shared expert (`t` rows) on its high-priority stream, writing `a`
@@ -3653,18 +3594,8 @@ impl<'m> GpuModel<'m> {
         self.g.record_bg(*jn, st)
     }
 
-    /// the shared expert's gate and up for `t` tokens into g / u (u = g + t * inter floats): with the EXL3 dense
-    /// half one launch for both (the same input), else two GEMVs
     fn shared_gate_up(&self, l: &DLayer, x: u64, g_ptr: u64, u_ptr: u64, t: usize) -> Result<()> {
-        if let (Some(mg), Some(mu)) = (&l.sh_gate.m1, &l.sh_up.m1) {
-            anyhow::ensure!(u_ptr == g_ptr + (t * mg.n * 4) as u64 && (mg.k, mg.n, mg.k2) == (mu.k, mu.n, mu.k2), "EXL3 shared expert: gate / up layout");
-            if t > 1 {
-                return self.m1_gemv_rows(l.sh_gate.buf.ptr, mg, 2, l.sh_up.buf.ptr, x, mg.k, 0, g_ptr, mg.n, t * mg.n, t, false);
-            }
-            return self.m1_gemv(&l.sh_gate, mg, 2, l.sh_up.buf.ptr, x, 0, g_ptr, false);
-        }
-        self.gemv_t(&l.sh_gate, x, g_ptr, t)?;
-        self.gemv_t(&l.sh_up, x, u_ptr, t)
+        self.kit().shared_gate_up(&l.sh_gate, &l.sh_up, x, g_ptr, u_ptr, t)
     }
 
     fn rmsnorm(&self, x: u64, w: &Buf, out: u64, n: usize, round: bool) -> Result<()> {
@@ -4198,17 +4129,11 @@ impl<'m> GpuModel<'m> {
         self.g.launch(self.k["mxfp4_codes_f32"], ((nb as u32).div_ceil(8), 1, 1), 256, 0, &[Arg::P(q), Arg::P(codes), Arg::P(units), Arg::I(nb as i32)])
     }
 
-    /// indexer_score on int8 tensor cores: `rows` query rows (codes / units) against the first `n` keys of `src`.
-    /// LUMA_IDX_QP (default 8) query pairs per block share its staged keys (idx_qp)
+    /// `Kit::idx_score_i8` over the first `n` keys of layer `src`
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn idx_score_i8(&self, qc: u64, qu: u64, src: usize, w: u64, score: u64, nvis: u64, n: usize, rows: usize) -> Result<()> {
         let (kc, ku) = self.layers[src].idx_codes.as_ref().unwrap();
-        static IDX_OPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("LUMA_IDX_OPT").is_ok_and(|v| v == "0"));
-        if rows == 1 && *IDX_OPT {
-            return self.g.launch(self.k["indexer_score_i8_1"], ((n as u32).div_ceil(64), 1, 1), 128, 0, &[Arg::P(qc), Arg::P(qu), Arg::P(kc.ptr), Arg::P(ku.ptr), Arg::P(w), Arg::P(score), Arg::P(nvis), Arg::I(n as i32), Arg::P(0), Arg::P(0)]);
-        }
-        let qp = idx_qp().min(rows.div_ceil(2)).max(1);
-        self.g.launch(self.k["indexer_score_i8"], ((n as u32).div_ceil(64), (rows.div_ceil(2 * qp)) as u32, 1), 128, 0, &[Arg::P(qc), Arg::P(qu), Arg::P(kc.ptr), Arg::P(ku.ptr), Arg::P(w), Arg::P(score), Arg::P(nvis), Arg::I(n as i32), Arg::I(rows as i32), Arg::P(0), Arg::P(0), Arg::I(qp as i32)])
+        self.kit().idx_score_i8(qc, qu, (kc.ptr, ku.ptr), w, score, nvis, n, rows)
     }
 
     /// [DS-P22] LUMA_PF_IDX_CLEAN: dense prefill indexer_score_i8 fused with cand_block=8 topk_blockmax on cand_layer.
@@ -4225,18 +4150,11 @@ impl<'m> GpuModel<'m> {
         )
     }
 
-    /// [DS-P22] LUMA_PF_IDX_CLEAN: dense prefill indexer_score_i8 with cand_block=8 keep_mask block skipping for decoder index layers.
+    /// `Kit::idx_score_i8_mask` over the first `n` keys of layer `src`
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn idx_score_i8_mask(&self, qc: u64, qu: u64, src: usize, w: u64, score: u64, nvis: u64, n: usize, rows: usize, keep_mask: u64, nbmax: usize) -> Result<()> {
         let (kc, ku) = self.layers[src].idx_codes.as_ref().unwrap();
-        let qp = idx_qp().min(rows.div_ceil(2)).max(1);
-        self.g.launch(
-            self.k["indexer_score_i8_mask"],
-            ((n as u32).div_ceil(64), (rows.div_ceil(2 * qp)) as u32, 1),
-            128,
-            0,
-            &[Arg::P(qc), Arg::P(qu), Arg::P(kc.ptr), Arg::P(ku.ptr), Arg::P(w), Arg::P(score), Arg::P(nvis), Arg::I(n as i32), Arg::I(rows as i32), Arg::P(keep_mask), Arg::I(nbmax as i32), Arg::I(qp as i32)],
-        )
+        self.kit().idx_score_i8_mask(qc, qu, (kc.ptr, ku.ptr), w, score, nvis, n, rows, keep_mask, nbmax)
     }
 
     #[allow(dead_code)]
@@ -4500,7 +4418,8 @@ impl<'m> GpuModel<'m> {
             }
             for (&(s, _), &(collapsed, _)) in toks.iter().zip(&st) {
                 self.set_lane(s);
-                self.step_end_mode(t_enq, StepPost::FullLogits, collapsed == 2)?;
+                let x = self.head_input(collapsed == 2)?;
+                self.step_end_mode(t_enq, StepPost::FullLogits, x)?;
                 ended += 1;
             }
             Ok(())
@@ -4651,6 +4570,9 @@ impl<'m> GpuModel<'m> {
     fn step_enqueue_mode(&mut self, token: u32, post: StepPost) -> Result<()> {
         let t_enq = std::time::Instant::now();
         let r = (|| -> Result<()> {
+            if self.split.is_some() {
+                return self.split_step(token, |s, x| s.step_end_mode(t_enq, post, x));
+            }
             self.step_begin(token)?;
             if let Some(n) = self.ds.as_mut() {
                 n.room(&self.g, self.pos, 1)?;
@@ -4660,7 +4582,8 @@ impl<'m> GpuModel<'m> {
                 self.ds_feature(li, self.h.ptr, 1)?;
                 collapsed = self.step_layer(li, collapsed, &mut tm)?;
             }
-            self.step_end_mode(t_enq, post, collapsed == 2)?;
+            let x = self.head_input(collapsed == 2)?;
+            self.step_end_mode(t_enq, post, x)?;
             if let Some(n) = self.ds.as_mut() {
                 n.read(1);
             }
@@ -4680,7 +4603,7 @@ impl<'m> GpuModel<'m> {
 
     /// LUMA_DSPARK: what the draft model takes from the `t` tokens, beside the last layer's wait for the CPU (`Dspark::ahead`)
     fn ds_ahead(&mut self, t: usize) -> Result<()> {
-        let (Some(n), Some((ev, s))) = (self.ds.as_mut(), self.l2pf_ld.as_ref()) else { return Ok(()) };
+        let (Some(n), Some((ev, s))) = (self.ds.as_mut(), self.l2pf_ld.as_ref().or(self.ds_bg.as_ref())) else { return Ok(()) };
         self.g.record(*ev, false)?;
         self.g.wait_bg(*ev, s)?;
         n.ahead(&self.g, s, t)
@@ -4990,15 +4913,19 @@ impl<'m> GpuModel<'m> {
         Ok((out, 2 * GPU_TOPK_K + 4))
     }
 
+    /// A step's head input: the last layer's tail collapsed the streams into x, and normed it (`normed`) or not
+    fn head_input(&self, normed: bool) -> Result<u64> {
+        if !normed {
+            self.rmsnorm(self.x.ptr, &self.out_norm, self.x.ptr, self.m.cfg.dim, false)?;
+        }
+        Ok(self.x.ptr)
+    }
+
     /// `step_enqueue` after the layers: the output head, the logits' download.
-    fn step_end_mode(&mut self, t_enq: std::time::Instant, post: StepPost, normed: bool) -> Result<()> {
+    fn step_end_mode(&mut self, t_enq: std::time::Instant, post: StepPost, x: u64) -> Result<()> {
         let c = &self.m.cfg;
         let d = c.dim;
-        // the last layer's hc_post_pre_mb collapsed the streams into x
-        if !normed {
-            self.rmsnorm(self.x.ptr, &self.out_norm, self.x.ptr, d, false)?;
-        }
-        self.gemv(&self.head, self.x.ptr, self.logits.ptr)?;
+        self.head_rows(x, self.logits.ptr, 1)?;
         if let Some(p) = self.prof.as_mut() {
             *p.entry("host: enqueue (no-prof only)").or_default() += t_enq.elapsed().as_secs_f64();
         }
@@ -5466,6 +5393,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist = m.history(&s.engram_hist)?.to_vec();
         self.pos = m.pos;
+        self.split_stale(0);
         self.tokp_ready_pos = usize::MAX;
         self.g.sync()
     }
@@ -5539,6 +5467,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist = p.engram[..engram_len].to_vec();
         self.pos = pos;
+        self.split_stale(0);
         self.tokp_ready_pos = usize::MAX;
         self.g.sync()
     }
@@ -5593,6 +5522,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist.truncate(m.engram_len);
         self.pos = m.pos;
+        self.split_stale(m.pos);
         self.tokp_ready_pos = usize::MAX;
         self.g.sync()
     }
@@ -5679,6 +5609,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist.truncate(s.engram_len);
         self.pos = s.pos;
+        self.split_stale(s.pos);
         self.tokp_ready_pos = usize::MAX;
         self.g.sync()
     }
@@ -5697,6 +5628,7 @@ impl GpuModel<'_> {
         }
         self.engram_hist.clear();
         self.pos = 0;
+        self.split_stale(keep);
         self.tokp_ready_pos = usize::MAX;
         self.topk_k = 0;
         let _ = self.shrink_kv(keep);

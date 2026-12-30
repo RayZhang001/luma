@@ -37,6 +37,8 @@ Paths relative to `src/`.
 | `gpumodel.rs` | DeepSeek GPU decode: dense half on GPU0, experts on GPU0 / GPU1 / CPU, sync-free per-layer handoff |
 | `gpumodel/prefill.rs` | DeepSeek prefill: encoder for every token, decoder dependency cone, grouped expert GEMMs, hybrid CPU share |
 | `gpumodel/dspark.rs` | DSpark on the GPU: guesses for several-token passes |
+| `gpumodel/rows.rs` | What a decode pass runs on one GPU: kernels, row buffers, the dense half over up to four tokens |
+| `gpumodel/shard.rs`, `kernels/shard.cuh` | `LUMA_SPLIT`: the dense half of decode over several GPUs |
 | `gpumodel/engram_io.rs` | decode's Engram row reads on one io_uring thread |
 | `gpumodel/vision.rs` | DeepSeek V4.1 Flash's vision tower on GPU0 |
 | `experts.rs` | VRAM expert stores (residency table), the hugepage RAM arena, file-tier read-ahead |

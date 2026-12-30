@@ -5003,28 +5003,21 @@ extern "C" __global__ void kv_finish_rows(const float *x, const float *w, int n,
 
 // combine_post_pre_norm (row t: h + 4 t dim, mixes + 24 t, the rest + t dim); collapse = 0: only h, as
 // combine_post_pre_mb's (an Engram layer changes h next). Grid (rows), block 1024, dim <= 8192.
-extern "C" __global__ __launch_bounds__(1024) void combine_post_pre_norm_rows(
-    const float *__restrict__ a, const float *__restrict__ out0, const uint8_t *__restrict__ xch,
-    int dim, int use_cpu, int use_gpu1, float *__restrict__ h, const float *__restrict__ mixes,
-    const float *__restrict__ w, float *__restrict__ y, float eps, int round, int collapse) {
-  pdl_entry();
+// `sum(i)`: value i of the row's FFN output, from wherever its parts are (combine_post_pre_norm_rows, split_moe_tail).
+template <class Sum>
+__device__ __forceinline__ void moe_tail_of(Sum sum, int dim, float *__restrict__ h, const float *__restrict__ mixes,
+                                              const float *__restrict__ w, float *__restrict__ y, float eps, int round, int collapse) {
   __shared__ float sh[32];
   const int tid = threadIdx.x, t = blockIdx.x;
   const size_t at = (size_t)t * dim;
-  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim) + at;
-  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim) + at;
-  a += at, out0 += at, y += at, h += 4 * at, mixes += t * 24;
+  y += at, h += 4 * at, mixes += t * 24;
   float xp[8];
   float ss = 0.f;
 #pragma unroll
   for (int j = 0; j < 8; j++) {
     int i = tid + j * 1024;
     if (i < dim) {
-      float v = a[i] + out0[i];
-      if (use_cpu) v += yc[i];
-      if (use_gpu1) v += y1[i];
-      if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, at + i);
-      float xv = bf16r(v);
+      float xv = bf16r(sum(i));
       float r0 = h[i], r1 = h[dim + i], r2 = h[2 * dim + i], r3 = h[3 * dim + i], n[4];
 #pragma unroll
       for (int k = 0; k < 4; k++) {
@@ -5048,17 +5041,35 @@ extern "C" __global__ __launch_bounds__(1024) void combine_post_pre_norm_rows(
     }
   }
 }
-
-// ablate_post_pre_norm, the normalized rows also written to hx (the CPU's and GPU1's input, mapped host memory).
-// Grid (rows), block 1024, d <= 8192.
-extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
-    float *__restrict__ h, const float *__restrict__ a, const float *__restrict__ v, const float *__restrict__ mixes,
-    const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
+extern "C" __global__ __launch_bounds__(1024) void combine_post_pre_norm_rows(
+    const float *__restrict__ a, const float *__restrict__ out0, const uint8_t *__restrict__ xch,
+    int dim, int use_cpu, int use_gpu1, float *__restrict__ h, const float *__restrict__ mixes,
+    const float *__restrict__ w, float *__restrict__ y, float eps, int round, int collapse) {
   pdl_entry();
+  const size_t at = (size_t)blockIdx.x * dim;
+  const volatile float *yc = (const volatile float *)(xch + XCH_X + 32 * dim) + at;
+  const volatile float *y1 = (const volatile float *)(xch + XCH_X + 64 * dim) + at;
+  a += at, out0 += at;
+  moe_tail_of([=](int i) {
+    float v = a[i] + out0[i];
+    if (use_cpu) v += yc[i];
+    if (use_gpu1) v += y1[i];
+    if (use_gpu1 > 1) v += more_sums(xch, dim, use_gpu1, at + i);
+    return v;
+  }, dim, h, mixes, w, y, eps, round, collapse);
+}
+
+// ablate_post_pre_norm, the normalized rows also written to hx (the CPU's and GPU1's input, mapped host memory; null: not).
+// Grid (rows), block 1024, d <= 8192. `sum(i)`: value i of the row's attention output (ablate_post_pre_norm_rows,
+// split_attn_tail).
+template <class Sum>
+__device__ __forceinline__ void attn_tail_of(Sum sum, float *__restrict__ h, const float *__restrict__ v, const float *__restrict__ mixes,
+                                               const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
   __shared__ float sh[32];
   const int tid = threadIdx.x, t = blockIdx.x;
   const size_t at = (size_t)t * d;
-  h += 4 * at, a += at, x += at, hx += at, mixes += t * 24;
+  h += 4 * at, x += at, mixes += t * 24;
+  if (hx) hx += at;
   float ax[8], vi[8];
   float s = 0.f;
   if (v) {
@@ -5066,7 +5077,7 @@ extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
     for (int j = 0; j < 8; j++) {
       int i = tid + j * 1024;
       if (i < d) {
-        float av = a[i], vv = v[i];
+        float av = sum(i), vv = v[i];
         ax[j] = av;
         vi[j] = vv;
         s += vv * av;
@@ -5079,7 +5090,7 @@ extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
   for (int j = 0; j < 8; j++) {
     int i = tid + j * 1024;
     if (i < d) {
-      float xv = v ? (ax[j] - s * vi[j]) : a[i];
+      float xv = v ? (ax[j] - s * vi[j]) : sum(i);
       float r0 = h[i], r1 = h[d + i], r2 = h[2 * d + i], r3 = h[3 * d + i], n[4];
 #pragma unroll
       for (int k = 0; k < 4; k++) {
@@ -5099,9 +5110,16 @@ extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
     if (i < d) {
       float o = bf16r(w[i] * (ax[j] * r));
       x[i] = o;
-      hx[i] = o;
+      if (hx) hx[i] = o;
     }
   }
+}
+extern "C" __global__ __launch_bounds__(1024) void ablate_post_pre_norm_rows(
+    float *__restrict__ h, const float *__restrict__ a, const float *__restrict__ v, const float *__restrict__ mixes,
+    const float *__restrict__ w, float *__restrict__ x, float *__restrict__ hx, int d, float eps) {
+  pdl_entry();
+  a += (size_t)blockIdx.x * d;
+  attn_tail_of([=](int i) { return a[i]; }, h, v, mixes, w, x, hx, d, eps);
 }
 
 // router_publish_par_nox: the rows' top-k one after another in one block, then the route published without the inputs
@@ -6730,3 +6748,5 @@ luma_sum_exp_stage2(const double *__restrict__ part_sum, int nblocks, double *__
 #include "qwen_m1g.cuh"  // [qwen4-35b] batched prefill: routed EXL3 experts as grouped tensor-core products
 #include "qwen_dflash2.cuh"  // [qwen35b-dflash2] the DFlash2 drafter
 #include "dspark_int4.cuh"  // DeepSeek's draft model (gpumodel/dspark.rs) on GPUs without sm120a.cu's FP4 tensor cores
+
+#include "shard.cuh"  // LUMA_SPLIT: the partial sums of a split dense half through mapped host memory

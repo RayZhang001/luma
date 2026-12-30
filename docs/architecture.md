@@ -262,6 +262,28 @@ conversation.
 `LUMA_ROUTE_BIAS=X` adds a selection bonus X to GPU-resident experts in the router's top-k, steering picks toward
 VRAM. It changes the model's routing (logged at load); off by default.
 
+### The dense half over several GPUs
+
+With `LUMA_SPLIT=1` every GPU ("card") runs every layer of decode, steps and several-token passes alike
+(`gpumodel/shard.rs`). The cards cannot read each other's memory on consumer GPUs, so what they share goes through mapped
+host memory, twice a layer:
+
+- **Each card's part.** Its own attention heads (`wq_b` cut by outputs, `wo_a` by groups, `wo_b` by inputs), its part of the
+  shared expert's hidden units, its resident routed experts and its rows of the output head. The parts are cut from the
+  EXL3 matrices at load. `wq_a`, `wkv`, compressor, indexer, norms, stream mixes and router are whole on every card.
+- **The sums.** After the attention, and again after the experts, each card writes its partial sum as bf16 and raises a
+  flag. The sublayer's tail on every card spins on all flags, adds the sums in card order and goes on as before
+  (`kernels/shard.cuh`). All cards therefore hold the same hyper-connection streams, bit for bit, and pick the same experts:
+  no route or expert input is sent between them. GPU0 alone tells the CPU worker the picks; all cards read its sum.
+- **Caches.** The attention has one key / value head for all query heads, so each card keeps a full copy of the window rows,
+  compressed rows and index keys (0.6 GB at 512K tokens). Passes write all copies. Where only GPU0's changed (a prompt, a
+  restored conversation), the others are brought up to date before the next step.
+- **Threads.** Each card's launches (about 900 a step) come from a thread of its own; Engram rows are projected on GPU0 and
+  sent to the others.
+
+Outputs differ in their last bits from an unsplit run: `wo_b`, the shared expert and the experts are summed in another order,
+and the sums cross as bf16. `LUMA_SPLIT_CHECK=1` compares all cards after each pass.
+
 ### Decode details
 
 - **CPU worker.** The CPU expert worker spins `LUMA_WORKER_SPIN_MS` (50) for the next layer's route, then polls every

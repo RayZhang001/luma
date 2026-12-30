@@ -334,6 +334,7 @@ GPU0's fast expert store alone, an arena and prefill buffers.
 | `LUMA_DUAL_K_FUSE` | on | In one-token decode, fuse a dual-K EXL3 layer's two quantization-type pairs (`1.5`–`3`-bit) into one 5-kernel pass per GPU (preserving the two-pass accumulation order, bit-identical); `0` runs the two type pairs as separate passes |
 | `LUMA_G1_SPLIT` | on | In one-token decode with the fused tail, a dual-K layer's two quantization-type pairs on GPU1 run on GPU1's two streams at once, each sum in its own row of the exchange slot, added by GPU0's combine in the one-stream order (the same bits); `0` runs them one after the other. Skipped automatically on layers fused by `LUMA_DUAL_K_FUSE` |
 | `LUMA_GPUS` | `2` | *Experimental.* With `--gpu1-gb`: how many GPUs the model uses, at most 4. Those after the second hold `--gpu1-gb` of experts each and compute them beside it, in decode and in prefill; they lend no memory (`LUMA_G1_LEND`) and take no part in `LUMA_TRADE` |
+| `LUMA_SPLIT` | off | *Experimental.* `1`: decode's attention, shared expert and output head run on all the GPUs `LUMA_GPUS` names, a part on each ([how](architecture.md#the-dense-half-over-several-gpus)). For two to four equal GPUs with `--gpu1-gb`, an EXL3 6-bit dense half (`LUMA_DENSE_EXL3`) and `LUMA_DRAFT` on. Takes about 2.3 GB of experts' memory on each GPU after the first. Outputs differ in their last bits |
 | `LUMA_G1_SPIN` | on | GPU1 waits for each layer's route in a spinning kernel that also copies the picks and the experts' input over, once; `0` uses `cuStreamWaitValue32`, and each expert kernel reads them from host memory |
 | `LUMA_WAIT_EARLY` | on | GPU0's stream waits for the decode FFN half's hyper-connection mixes and GPU1's flags before the CPU's flag instead of after it; `0` restores the earlier order |
 | `LUMA_L2PF` | `all` | Which of the next layer's attention weights are pulled into L2 during the CPU wait: `all` (the whole layer, about 97 MB), `qakv` (q_a and kv only, about 7.5 MB) or `off`. The values read are the same |
@@ -618,6 +619,7 @@ All of these are diagnostic.
 | `LUMA_HC_DOTS_T` | off | *Set (any value).* Prefill hc mix dots one token per block instead of 12 tokens x 12 mixes |
 | `LUMA_CPU_NOOP` | off | `1`: skip the CPU experts to time the bare handoff. Wrong output |
 | `LUMA_SKIP_EXPERTS` | off | `1`: skip the routed experts. Wrong output |
+| `LUMA_SPLIT_CHECK` | off | `1`: with `LUMA_SPLIT`, compare every GPU's streams and caches with the first one's after each decode pass and report differences. Slow |
 
 #### Command-line tools and tests
 

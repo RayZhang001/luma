@@ -2802,6 +2802,7 @@ impl GpuModel<'_> {
 
     pub(super) fn prefill_pass(&mut self, pb: &PrefillBufs, tokens: &[u32], last: bool, all_logits: bool) -> Result<Option<Vec<Vec<f32>>>> {
         self.ensure_kv(self.pos + tokens.len())?;
+        self.split_stale(self.pos);
         // Keep ownership outside all fallible layer work. Kernels/copies can still reference these pinned
         // buffers on an early return, including returns before the CPU caller starts or after it joins.
         let mut hybrid = self.hybrid.take();

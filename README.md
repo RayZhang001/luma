@@ -60,7 +60,7 @@ The family is detected from the model file. All serve images, Chat Completions a
 
 - Linux on x86-64 with AVX2 and FMA; AVX-512 and AVX-VNNI kernels are used when the CPU has them.
 - An NVIDIA GPU with at least 24 GB of memory (the default build covers compute capability 8.6-8.9 and 12.x), the
-  CUDA Toolkit 13 with a matching driver, and Rust 1.85 or newer.
+  CUDA Toolkit 13 with a matching driver, and Rust 1.89 or newer.
 - System RAM for the experts that do not fit on the GPU: about 128 GB for DeepSeek V4.1 Flash at 2 to 3 bits per
   weight, about 96 GB for Qwen3.8-Flash-Next. A fast NVMe SSD with room for the weights.
 

@@ -29,7 +29,8 @@ are faster on Intel CPUs with AVX-VNNI.
   share of each chunk's rows. Its buffers are lent to experts between prompts.
 - Both change the last bits of the outputs. Without them outputs are the same bits as in 1.9.5. Tested on two to four RTX 3090 (long prompts on
   three and four), not on other GPUs.
-- This release has run on RTX 3090s only so far, not on an RTX 50. If something is wrong there, please open an issue and go back to 1.9.5.
+- Tested by [@RayZhang001](https://github.com/RayZhang001) on an RTX 5090 with an RTX 3090, without the two options above: same bits and speed
+  as 1.9.5 with the new kernel below.
 - **Faster AVX2 + AVX-VNNI kernel for EXL3 experts,** by [@RayZhang001](https://github.com/RayZhang001)
   ([#2](https://github.com/joaosump/luma/pull/2)), with the same bits.
 - `LUMA_SPLIT_CHECK=1` compares the GPUs' streams and caches after each pass; `LUMA_PROF=cards` shows what each GPU's time went into in prompts.

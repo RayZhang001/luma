@@ -4,7 +4,8 @@
 //! LUMA_BENCH_CPUS=a,b,..: the CPUs to run on (the first one for single-thread rates, the next ones for
 //! the pools, the last for the spinning caller); default 0.. (one thread per P-core at 8). `t16`: only the T16 rows
 //! (in-cache kernel rate and 6-expert layer calls of dsx-t16's two layer mixes next to IQ2_XXS and IQ1_M), with `exl3`
-//! only EXL3's of them.
+//! only EXL3's of them. `t16 decode`: decode's layer calls instead: 1 to 4 EXL3 experts of 1.5 to 3 bits, 1 to 4 tokens,
+//! on all the pool's CPUs (with LUMA_T16_PROF=1 the time per phase); LUMA_BENCH_GAP_US: the caller's wait between calls.
 
 use luma::cpu::moe::{CpuMoe, ExpertW};
 use luma::cpu::pool::{Ctx, Pool};
@@ -243,6 +244,59 @@ fn t16_bench(nexp: usize, threads: &[usize], rng: &mut Rng) {
     }
 }
 
+/// Decode's layer calls: `ne` EXL3 experts (types cycling over 1.5 to 3 bits, streamed from RAM), all `t` tokens routed
+/// to each, on the whole pool: median and mean ms per call, GB/s of weights
+fn decode_bench(nexp: usize, th: usize, rng: &mut Rng) {
+    use GType::*;
+    use luma::cpu::moe::t16_prof;
+    let gap = Duration::from_micros(std::env::var("LUMA_BENCH_GAP_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    luma::cpu::pool::pin_to(caller_cpu());
+    let exs = make(&[(Exl3M1K15, Exl3M1K15), (Exl3M1K2, Exl3M1K2), (Exl3M1K25, Exl3M1K25), (Exl3M1K2, Exl3M1K25), (Exl3M1K3, Exl3M1K3)], nexp, rng);
+    let ew = views(&exs);
+    let mut moe = CpuMoe::new(Pool::new(&cpus(th), Duration::from_millis(50)));
+    println!("{th} threads, {nexp} experts, ms per call: median (mean), GB/s of the mean");
+    // the first calls bring the cores to their clock
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(200) {
+        moe.forward(&ew[..1], DIM, &vec![0.5; DIM], 1, &[1.0], &mut vec![0f32; DIM]);
+    }
+    for (ne, t) in [(1usize, 1usize), (2, 1), (3, 1), (4, 1), (6, 1), (1, 2), (2, 2), (4, 2), (1, 4), (2, 4), (4, 4)] {
+        let x: Vec<f32> = (0..t * DIM).map(|_| rng.normal()).collect();
+        let w = vec![0.25f32; ne * t];
+        let mut out = vec![0f32; t * DIM];
+        let calls = nexp / ne;
+        let (mut ms, mut bytes) = (vec![], 0usize);
+        let mut p0 = [0u64; t16_prof::N];
+        for pass in 0..5 {
+            if pass == 1 {
+                p0 = t16_prof::snapshot();
+            }
+            for g in 0..calls {
+                let ex = &ew[ne * g..ne * (g + 1)];
+                let t0 = Instant::now();
+                while t0.elapsed() < gap {
+                    std::hint::spin_loop();
+                }
+                let t0 = Instant::now();
+                moe.forward(ex, DIM, &x, t, &w, &mut out);
+                if pass > 0 {
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    bytes += ex.iter().map(|e| e.bytes()).sum::<usize>();
+                }
+            }
+        }
+        let sum: f64 = ms.iter().sum();
+        ms.sort_by(f64::total_cmp);
+        println!("  {ne} experts T={t}: {:6.3} ({:6.3}) ms {:6.1} GB/s", ms[ms.len() / 2], sum / ms.len() as f64, bytes as f64 / sum / 1e6);
+        if t16_prof::on() {
+            let p = t16_prof::snapshot();
+            let per = ms.len() as f64 * th as f64 * 1e3;
+            let line: Vec<String> = t16_prof::NAMES.iter().enumerate().map(|(i, n)| format!("{n} {:.0}", (p[i] - p0[i]) as f64 / per)).collect();
+            println!("      us per worker and call: {}", line.join(", "));
+        }
+    }
+}
+
 fn main() {
     let quick = std::env::args().any(|a| a == "quick");
     let nexp = if quick { 12 } else { 64 };
@@ -250,6 +304,10 @@ fn main() {
     use GType::*;
     if std::env::args().any(|a| a == "t16") {
         let n = bench_cpus().map_or(16, |l| l.len().saturating_sub(2).max(1));
+        if std::env::args().any(|a| a == "decode") {
+            decode_bench(nexp, n, &mut rng);
+            return;
+        }
         let th: Vec<usize> = [1usize, 8, 16].into_iter().filter(|&t| t <= n).chain((n > 1 && ![8, 16].contains(&n)).then_some(n)).collect();
         t16_bench(nexp, &th, &mut rng);
         return;

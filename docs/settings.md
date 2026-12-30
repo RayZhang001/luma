@@ -180,7 +180,7 @@ that path. All of them leave outputs bit-identical unless the row says otherwise
 | `LUMA_T16_MULTI` | on | Multi-token T16 GEMVs on the CPU; `0` runs one GEMV per token (a baseline for benchmarks) |
 | `LUMA_T16_TAIL` | `2,1` | `forward_t16`'s schedule as `TPER[,TW]`: each expert's last gate / up columns as a tail of `TW`-column units (1-2), about `TPER` per worker; `0` = no tail, every unit 4 columns |
 | `LUMA_T16_PIPE` | on | Down units take an expert's h blocks as they become ready instead of after a barrier; `0` keeps the barrier |
-| `LUMA_T16_DNSPLIT` | off | *Experimental.* `1`: in one-token calls the down work items are (unit, expert) pairs, so idle workers take single experts' slices at the end |
+| `LUMA_T16_DNSPLIT` | on for pools of more than 16 threads | `1`: the down work items are 1 to 8 tile columns of one expert, at least about 6 per worker, instead of 128 outputs of every expert; `0`: whole units |
 | `LUMA_M1K_PREP` | on | Direct AVX-512 activation preparation for the EXL3 CPU kernel; `0` uses the previous preparation |
 | `LUMA_T16_SPLIT` | `4,3` | k-splits `GU,D` of the T16 / EXL3 decode GEMVs on the GPU (gate / up 1-10, down 1-9). Sets the order of the partial sums, so other values change outputs at rounding level |
 | `LUMA_GPU_DUAL_K` | on | A pure T16 / EXL3 layer may hold two distinct (gate / up, down) type pairs in the GPU store, so per-expert mixed quantizations fill it; `0` limits each layer to one pair |
@@ -638,6 +638,7 @@ All of these are diagnostic.
 | `QW_TF_PREFILL` | off | `luma qwen-tf`: `1` runs the tokens through the batched prefill (one chunk) and takes every position's logits from it |
 | `LUMA_TEST_CPUS` | `0-5` | CPU list (`a,b,...`) of the T16 pool tests |
 | `LUMA_BENCH_CPUS` | | `cpubench`: at least 3 comma-separated CPUs: the single-thread CPU, the pool's, the caller's |
+| `LUMA_BENCH_GAP_US` | `0` | `cpubench t16 decode`: microseconds the caller waits between layer calls |
 
 Tests that need model data read further variables; see [development](development.md).
 

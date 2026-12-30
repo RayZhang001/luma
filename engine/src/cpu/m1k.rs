@@ -513,7 +513,7 @@ mod ymmv {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
+    unsafe fn load_d_single<const K2: usize, const G: usize, const H: usize>(t: *const u8) -> __m256i {
         unsafe {
             let (base, delta, _, _) = params(K2, G);
             let off_h = base + if H == 0 { 0 } else { delta as isize };
@@ -824,20 +824,26 @@ mod ymmv {
     }
 }
 
-/// EXL3 mul1 on plain AVX2 (no VNNI). Two windows of a tile row share a dword's 16-bit halves, W = [w, w'], and the state's
-/// product with MUL1 is taken on 16-bit multiplies: its low half L = lo(W m0), its high half H = hi(W m0) + lo(W m1) (mod
-/// 2^16). The four bytes of L and H summed per half are the two byte sums [B, B'] (<= 1,020), and one vpmaddwd with the
-/// pair [q, q'] (`Act::x2`) adds q B + q' B'. Every step is exact, so the integers are the other kernels'.
+/// EXL3 mul1 on plain AVX2 (no VNNI), laid out for Zen 2, where only one of the four vector pipes multiplies (`vpmaddubsw`
+/// and `vpsadbw` too), one shifts, and lane-crossing and per-lane shifts take two cycles. Two windows of a tile row share a
+/// dword's 16-bit halves, W = [w, w'], and the state's product with MUL1 is taken on 16-bit multiplies: its low half
+/// L = lo(W m0), its high half H = hi(W m0) + lo(W m1) (mod 2^16). The four bytes of L and H are summed with masks, byte
+/// shuffles and adds to [B, B'] (<= 1,020), and one vpmaddwd with the pair [q, q'] (`Act::x2`) adds q B + q' B'. Every step
+/// is exact, so the integers are the other kernels'.
+///
+/// A tile is loaded as 16-byte pieces that hold two of its eight lanes (one at K = 3): one in-lane shuffle a register
+/// then gives both halves' dwords. The columns stay in that order (`in_order` restores theirs once per 256 inputs).
 #[cfg(target_arch = "x86_64")]
 mod ymm {
-    use super::ymmv::{load_d_pair, load_d_single, params};
+    use super::ymmv::{load_d_pair, params};
     use super::*;
     use std::arch::x86_64::*;
 
     struct K {
         m0: __m256i,
         m1: __m256i,
-        ones: __m256i,
+        lo: __m256i,
+        hi: __m256i,
     }
 
     /// [B(window with shift `sa`), B(window with shift `sb`)] of each dword of `d` (0 <= sa, sb <= 16)
@@ -847,60 +853,220 @@ mod ymm {
         let w = _mm256_blend_epi16::<0xAA>(_mm256_srl_epi32(d, _mm_cvtsi32_si128(sa)), _mm256_sll_epi32(d, _mm_cvtsi32_si128(16 - sb)));
         let l = _mm256_mullo_epi16(w, c.m0);
         let h = _mm256_add_epi16(_mm256_mulhi_epu16(w, c.m0), _mm256_mullo_epi16(w, c.m1));
-        _mm256_add_epi16(_mm256_maddubs_epi16(l, c.ones), _mm256_maddubs_epi16(h, c.ones))
+        let even = _mm256_add_epi16(_mm256_and_si256(l, c.lo), _mm256_and_si256(h, c.lo));
+        let odd = _mm256_add_epi16(_mm256_shuffle_epi8(l, c.hi), _mm256_shuffle_epi8(h, c.hi));
+        _mm256_add_epi16(even, odd)
     }
 
+    /// the byte offset of quad `g`'s pieces from their first lane's bytes
+    const fn piece(k2: usize, g: usize) -> isize {
+        match (k2, g) {
+            (3, _) | (4, 0..=2) | (5, 0) | (6, _) => -2,
+            (4, _) | (5, 1) => 0,
+            (5, 2) => 3,
+            _ => 4,
+        }
+    }
+
+    /// the shuffle that takes quad `g`'s dwords (big-endian) out of a piece: lanes 0 and 1 as [d0 d1 | d0' d1'], or with
+    /// one lane a piece [d0 _ d1 _] (`odd`: [_ d0 _ d1]). Bytes outside the piece are zeroed; no window reads them.
+    const fn shuffle(k2: usize, g: usize, odd: bool) -> [u8; 32] {
+        let (base, delta, s0, s1) = params(k2, g);
+        let mut m = [0x80u8; 32];
+        // (k2 = 8 loads through ymmv's load_d_pair)
+        let mut i = if k2 == 8 { 4 } else { 0 };
+        while i < 4 {
+            let (lane, half, at) = if k2 == 6 { (0, i, 2 * i + odd as usize) } else { (i / 2, i % 2, i) };
+            if half < 2 {
+                let sh = if half == 0 { s0 } else { s1 };
+                let from = base + (half * delta + lane * 2 * k2) as isize - piece(k2, g);
+                let mut b = 0;
+                while b < 4 {
+                    // byte `b` of the dword is stream byte from + 3 - b and holds bits 8 b .. 8 b + 8
+                    let src = from + 3 - b as isize;
+                    if src >= 0 && src < 16 {
+                        m[4 * at + b] = src as u8;
+                        m[16 + 4 * at + b] = src as u8;
+                    } else {
+                        assert!(8 * b as i32 >= sh[0] + 16 || 8 * b as i32 + 8 <= sh[3]);
+                    }
+                    b += 1;
+                }
+            }
+            i += 1;
+        }
+        m
+    }
+
+    struct Quad<const K2: usize, const G: usize>;
+    impl<const K2: usize, const G: usize> Quad<K2, G> {
+        const SHUF: [u8; 32] = shuffle(K2, G, false);
+        const SHUF_ODD: [u8; 32] = shuffle(K2, G, true);
+        const SH: ([i32; 4], [i32; 4]) = {
+            let (_, _, s0, s1) = params(K2, G);
+            (s0, s1)
+        };
+    }
+
+    /// pieces at bytes `a` and `b` of the tile (`a` = -2 wraps to the tile's end)
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn add<const N: usize>(acc: &mut [__m256i; N], b: __m256i, x: &[*const i32; N], at: usize) {
+    unsafe fn pieces<const K2: usize>(t: *const u8, a: isize, b: isize) -> __m256i {
         unsafe {
-            for j in 0..N {
-                acc[j] = _mm256_add_epi32(acc[j], _mm256_madd_epi16(b, _mm256_set1_epi32(*x[j].add(at))));
+            let lo = if a < 0 {
+                _mm_alignr_epi8::<14>(_mm_loadu_si128(t as *const __m128i), _mm_loadu_si128(t.add(16 * K2 - 16) as *const __m128i))
+            } else {
+                _mm_loadu_si128(t.offset(a) as *const __m128i)
+            };
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), _mm_loadu_si128(t.offset(b) as *const __m128i))
+        }
+    }
+
+    /// a tile's registers: K 1.5 one pair, K 2 a pair per piece offset, K 2.5 none (each quad loads its own), K 3 four
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn tile<const K2: usize>(t: *const u8) -> [__m256i; 4] {
+        unsafe {
+            let z = _mm256_setzero_si256();
+            match K2 {
+                3 => [pieces::<K2>(t, -2, 10), pieces::<K2>(t, 22, 34), z, z],
+                4 => [
+                    pieces::<K2>(t, -2, 14),
+                    _mm256_loadu_si256(t.add(30) as *const __m256i),
+                    _mm256_loadu_si256(t as *const __m256i),
+                    _mm256_loadu_si256(t.add(32) as *const __m256i),
+                ],
+                6 => [pieces::<K2>(t, -2, 46), pieces::<K2>(t, 10, 58), pieces::<K2>(t, 22, 70), pieces::<K2>(t, 34, 82)],
+                _ => [z; 4],
             }
         }
     }
 
-    /// quad `G` of a tile, its 16 columns (up to three tokens: both halves' accumulators fit in registers)
+    /// quad `G`'s dwords in two registers (columns 0..8 and 8..16 in `in_order`'s order)
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn quad<const N: usize, const K2: usize, const G: usize>(t: *const u8, kb: usize, x: &[*const i32; N], c: &K, acc: &mut [[__m256i; N]; 2]) {
+    unsafe fn dwords<const K2: usize, const G: usize>(t: *const u8, v: &[__m256i; 4]) -> (__m256i, __m256i) {
         unsafe {
-            let (_, _, s0, s1) = params(K2, G);
-            let (d0, d1) = load_d_pair::<K2, G>(t);
-            let [a0, a1] = acc;
-            let at = 8 * kb + G;
-            add(a0, sums(d0, s0[0], s0[1], c), x, at);
-            add(a1, sums(d1, s1[0], s1[1], c), x, at);
-            add(a0, sums(d0, s0[2], s0[3], c), x, at + 4);
-            add(a1, sums(d1, s1[2], s1[3], c), x, at + 4);
+            if K2 == 8 {
+                return load_d_pair::<K2, G>(t);
+            }
+            let shuf = _mm256_loadu_si256(const { &Quad::<K2, G>::SHUF }.as_ptr() as *const __m256i);
+            if K2 == 6 {
+                let odd = _mm256_loadu_si256(const { &Quad::<K2, G>::SHUF_ODD }.as_ptr() as *const __m256i);
+                let a = _mm256_blend_epi32::<0xAA>(_mm256_shuffle_epi8(v[0], shuf), _mm256_shuffle_epi8(v[1], odd));
+                let b = _mm256_blend_epi32::<0xAA>(_mm256_shuffle_epi8(v[2], shuf), _mm256_shuffle_epi8(v[3], odd));
+                return (_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+            }
+            let (a, b) = match K2 {
+                3 => (v[0], v[1]),
+                4 => if G < 3 { (v[0], v[1]) } else { (v[2], v[3]) },
+                _ => {
+                    let o = const { piece(K2, G) };
+                    (pieces::<K2>(t, o, o + 20), pieces::<K2>(t, o + 40, o + 60))
+                }
+            };
+            let (a, b) = (_mm256_shuffle_epi8(a, shuf), _mm256_shuffle_epi8(b, shuf));
+            if K2 == 4 {
+                return (a, b);
+            }
+            split(a, b)
         }
     }
 
-    /// quad `G` of a tile, columns 8 H .. 8 H + 8
+    /// the even and the odd dwords of a and b
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn quad_half<const N: usize, const K2: usize, const G: usize, const H: usize>(t: *const u8, kb: usize, x: &[*const i32; N], c: &K, acc: &mut [__m256i; N]) {
+    unsafe fn split(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
+        let (a, b) = (_mm256_castsi256_ps(a), _mm256_castsi256_ps(b));
+        (_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(a, b)), _mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(a, b)))
+    }
+
+    /// two accumulators in `dwords`' column order -> columns 0..8 and 8..16
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn in_order<const K2: usize>(a: [__m256i; 2]) -> [__m256i; 2] {
         unsafe {
-            let (_, _, s0, s1) = params(K2, G);
-            let sh = if H == 0 { s0 } else { s1 };
-            let d = load_d_single::<K2, G, H>(t);
-            let at = 8 * kb + G;
-            add(acc, sums(d, sh[0], sh[1], c), x, at);
-            add(acc, sums(d, sh[2], sh[3], c), x, at + 4);
+            let (a0, a1) = if K2 == 4 { split(a[0], a[1]) } else { (a[0], a[1]) };
+            if K2 >= 6 { [a0, a1] } else { [_mm256_permute4x64_epi64::<0xD8>(a0), _mm256_permute4x64_epi64::<0xD8>(a1)] }
         }
     }
 
+    /// quad `G`'s byte sums: the two registers of `dwords` for pair word G, then for G + 4
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn half<const N: usize, const K2: usize, const H: usize>(col: *const u8, gr: usize, x: &[*const i32; N], c: &K) -> [__m256i; N] {
+    unsafe fn quad<const K2: usize, const G: usize>(t: *const u8, v: &[__m256i; 4], c: &K) -> [__m256i; 4] {
         unsafe {
-            let mut acc = [_mm256_setzero_si256(); N];
+            const { assert!(K2 != 4 || Quad::<4, 0>::SH.0[0] == Quad::<4, 0>::SH.1[0]) };
+            let (d0, d1) = dwords::<K2, G>(t, v);
+            let (s0, s1) = const { Quad::<K2, G>::SH };
+            [sums(d0, s0[0], s0[1], c), sums(d1, s1[0], s1[1], c), sums(d0, s0[2], s0[3], c), sums(d1, s1[2], s1[3], c)]
+        }
+    }
+
+    /// tokens from which a group's byte sums are first decoded to a buffer (8 KiB) and then taken once per token
+    const BUF_MIN: usize = 3;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn group<const N: usize, const K2: usize>(col: *const u8, gr: usize, x: &[*const i32; N], c: &K) -> [[__m256i; 2]; N] {
+        unsafe {
+            let mut acc = [[_mm256_setzero_si256(); 2]; N];
             for kb in 16 * gr..16 * gr + 16 {
                 let t = col.add(kb * 16 * K2);
-                quad_half::<N, K2, 0, H>(t, kb, x, c, &mut acc);
-                quad_half::<N, K2, 1, H>(t, kb, x, c, &mut acc);
-                quad_half::<N, K2, 2, H>(t, kb, x, c, &mut acc);
-                quad_half::<N, K2, 3, H>(t, kb, x, c, &mut acc);
+                let v = tile::<K2>(t);
+                macro_rules! q {
+                    ($g:literal) => {{
+                        let b = quad::<K2, $g>(t, &v, c);
+                        for j in 0..N {
+                            let x0 = _mm256_set1_epi32(*x[j].add(8 * kb + $g));
+                            let x1 = _mm256_set1_epi32(*x[j].add(8 * kb + $g + 4));
+                            acc[j][0] = _mm256_add_epi32(acc[j][0], _mm256_madd_epi16(b[0], x0));
+                            acc[j][1] = _mm256_add_epi32(acc[j][1], _mm256_madd_epi16(b[1], x0));
+                            acc[j][0] = _mm256_add_epi32(acc[j][0], _mm256_madd_epi16(b[2], x1));
+                            acc[j][1] = _mm256_add_epi32(acc[j][1], _mm256_madd_epi16(b[3], x1));
+                        }
+                    }};
+                }
+                q!(0);
+                q!(1);
+                q!(2);
+                q!(3);
+            }
+            acc
+        }
+    }
+
+    #[repr(align(32))]
+    struct Buf([std::mem::MaybeUninit<[__m256i; 4]>; 64]);
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn group_buf<const N: usize, const K2: usize>(col: *const u8, gr: usize, x: &[*const i32; N], c: &K) -> [[__m256i; 2]; N] {
+        unsafe {
+            let mut buf = Buf([const { std::mem::MaybeUninit::uninit() }; 64]);
+            for kb in 0..16 {
+                let t = col.add((16 * gr + kb) * 16 * K2);
+                let v = tile::<K2>(t);
+                buf.0[4 * kb].write(quad::<K2, 0>(t, &v, c));
+                buf.0[4 * kb + 1].write(quad::<K2, 1>(t, &v, c));
+                buf.0[4 * kb + 2].write(quad::<K2, 2>(t, &v, c));
+                buf.0[4 * kb + 3].write(quad::<K2, 3>(t, &v, c));
+            }
+            let b = buf.0.as_ptr() as *const [__m256i; 4];
+            let mut acc = [[_mm256_setzero_si256(); 2]; N];
+            for j in 0..N {
+                let xj = x[j].add(128 * gr);
+                let mut a = [_mm256_setzero_si256(); 2];
+                for i in 0..64 {
+                    let (b, at) = (&*b.add(i), 8 * (i / 4) + i % 4);
+                    let x0 = _mm256_set1_epi32(*xj.add(at));
+                    let x1 = _mm256_set1_epi32(*xj.add(at + 4));
+                    a[0] = _mm256_add_epi32(a[0], _mm256_madd_epi16(x0, b[0]));
+                    a[1] = _mm256_add_epi32(a[1], _mm256_madd_epi16(x0, b[1]));
+                    a[0] = _mm256_add_epi32(a[0], _mm256_madd_epi16(x1, b[2]));
+                    a[1] = _mm256_add_epi32(a[1], _mm256_madd_epi16(x1, b[3]));
+                }
+                acc[j] = a;
             }
             acc
         }
@@ -911,7 +1077,15 @@ mod ymm {
     #[allow(clippy::too_many_arguments)]
     unsafe fn gemv_n<const N: usize, const K2: usize>(m: &[u8], k: usize, acts: &[&Act], nb0: usize, nb1: usize, outs: &mut [&mut [f32]], g0: usize, g1: usize) {
         unsafe {
-            let c = K { m0: _mm256_set1_epi16(t16::MUL1 as u16 as i16), m1: _mm256_set1_epi16((t16::MUL1 >> 16) as u16 as i16), ones: _mm256_set1_epi8(1) };
+            // hidden from the compiler, which would make the shuffle a vpsrlw and crowd Zen 2's one shift pipe
+            let mut hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, -1, 3, -1, 5, -1, 7, -1, 9, -1, 11, -1, 13, -1, 15, -1));
+            std::arch::asm!("/* {0} */", inout(ymm_reg) hi, options(pure, nomem, nostack, preserves_flags));
+            let c = K {
+                m0: _mm256_set1_epi16(t16::MUL1 as u16 as i16),
+                m1: _mm256_set1_epi16((t16::MUL1 >> 16) as u16 as i16),
+                lo: _mm256_set1_epi16(0xFF),
+                hi,
+            };
             let x: [*const i32; N] = std::array::from_fn(|i| acts[i].x2.as_ptr());
             let cb = _mm256_set1_ps(C_B);
             for nb in nb0..nb1 {
@@ -924,26 +1098,15 @@ mod ymm {
                 }
                 let col = m.as_ptr().add(nb * (k / 16) * 16 * K2);
                 for gr in g0..g1 {
-                    let acc = if N < 4 {
-                        let mut acc = [[_mm256_setzero_si256(); N]; 2];
-                        for kb in 16 * gr..16 * gr + 16 {
-                            let t = col.add(kb * 16 * K2);
-                            quad::<N, K2, 0>(t, kb, &x, &c, &mut acc);
-                            quad::<N, K2, 1>(t, kb, &x, &c, &mut acc);
-                            quad::<N, K2, 2>(t, kb, &x, &c, &mut acc);
-                            quad::<N, K2, 3>(t, kb, &x, &c, &mut acc);
-                        }
-                        acc
-                    } else {
-                        [half::<N, K2, 0>(col, gr, &x, &c), half::<N, K2, 1>(col, gr, &x, &c)]
-                    };
+                    let acc = if N < BUF_MIN { group::<N, K2>(col, gr, &x, &c) } else { group_buf::<N, K2>(col, gr, &x, &c) };
                     for j in 0..N {
                         let s = *acts[j].s.get_unchecked(gr);
                         let off = _mm256_set1_epi32(510 * s);
                         let c1s = _mm256_set1_ps(C_1 * s as f32);
                         let dd = _mm256_set1_ps(*acts[j].d.get_unchecked(gr));
+                        let a = in_order::<K2>(acc[j]);
                         for h in 0..2 {
-                            f[j][h] = _mm256_fmadd_ps(dd, _mm256_fmsub_ps(cb, _mm256_cvtepi32_ps(_mm256_sub_epi32(acc[h][j], off)), c1s), f[j][h]);
+                            f[j][h] = _mm256_fmadd_ps(dd, _mm256_fmsub_ps(cb, _mm256_cvtepi32_ps(_mm256_sub_epi32(a[h], off)), c1s), f[j][h]);
                         }
                     }
                 }

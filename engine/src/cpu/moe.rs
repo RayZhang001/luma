@@ -253,9 +253,9 @@ fn pf_load(experts: &[[&[u8]; 3]], t16: &[(bool, bool)], t16_call: bool, dim: us
 /// up columns as a guided tail of `tw`-column units, about `tper` per worker (0: none, every unit 4 columns), and down
 /// without a barrier (`pipe`: each down unit takes an expert's h blocks as they become ready). dsx's default: 2 tail
 /// units of 1 column per worker, and pipe. From LUMA_T16_TAIL=TPER[,TW] (0 = none) and LUMA_T16_PIPE=0|1.
-/// `dsplit` (LUMA_T16_DNSPLIT=1; one-token calls): down work items are (unit, expert) pairs instead of whole units, so
-/// idle workers take single experts' slices at the end; the worker finishing a unit's last expert adds them all in call
-/// order (the same sums).
+/// `dsplit` (LUMA_T16_DNSPLIT=0|1; default: pools of more than 16 threads): down work items are 1 to 8 tile columns of one
+/// expert in a unit, so that every worker gets several (whole units leave most of 30 workers idle for the second round of
+/// 40); the worker finishing a unit's last item adds all experts' outputs in call order (the same sums).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct T16Sched {
     pub tper: usize,
@@ -266,13 +266,13 @@ pub struct T16Sched {
 
 impl T16Sched {
     pub const BARRIER: T16Sched = T16Sched { tper: 0, tw: 1, pipe: false, dsplit: false };
-    pub fn from_env() -> T16Sched {
+    pub fn from_env(threads: usize) -> T16Sched {
         let t: Vec<usize> = std::env::var("LUMA_T16_TAIL").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
         T16Sched {
             tper: t.first().copied().unwrap_or(2),
             tw: t.get(1).copied().unwrap_or(1).clamp(1, 2),
             pipe: std::env::var("LUMA_T16_PIPE").map_or(true, |v| v != "0"),
-            dsplit: std::env::var("LUMA_T16_DNSPLIT").is_ok_and(|v| v == "1"),
+            dsplit: std::env::var("LUMA_T16_DNSPLIT").map_or(threads > 16, |v| v == "1"),
         }
     }
 }
@@ -293,9 +293,10 @@ struct T16Scratch {
     /// per (expert, 256-block of h): 1 once the block's down input is prepared (phase 3 waits on it)
     ready: Vec<AtomicU32>,
     next: [Padded; 2],
-    /// T16Sched::dsplit: per (down unit, expert) its 128 outputs (one token), taken flags, and per unit
-    /// the experts done
-    dslot: Vec<[f32; 128]>,
+    /// T16Sched::dsplit: per (down unit, routed expert row) its 128 outputs, taken flags, and per unit the
+    /// experts done; `dparts`: per (unit, expert) its tile columns done
+    dslot: Vec<Out128>,
+    dparts: Vec<AtomicU32>,
     dclaim: Vec<AtomicBool>,
     ddone: Vec<AtomicU32>,
 }
@@ -303,6 +304,11 @@ struct T16Scratch {
 #[repr(align(128))]
 #[derive(Default)]
 struct Padded(AtomicUsize);
+
+/// a down unit's outputs, each tile column's 16 in a cache line of its own
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Out128(#[allow(dead_code)] [f32; 128]); // (read through a raw pointer)
 
 /// LUMA_T16_PROF=1 (read once): forward_t16 times its phases on every worker, summed over workers and
 /// calls in ns: [dispatch (call start -> worker start), x prep, barrier, gate/up kernel, gate/up post (post_block,
@@ -411,6 +417,7 @@ unsafe impl Sync for Job<'_> {}
 impl CpuMoe {
     pub fn new(pool: Pool) -> CpuMoe {
         CpuMoe {
+            t16_sched: T16Sched::from_env(pool.threads()),
             pool,
             xa: QAct::default(),
             xa_valid: false,
@@ -423,7 +430,6 @@ impl CpuMoe {
             cnt: vec![],
             claim: vec![],
             t16: T16Scratch::default(),
-            t16_sched: T16Sched::from_env(),
             t16_mix: std::env::var("LUMA_T16_MIX").map_or(true, |v| v != "0"),
             pf: vec![],
             pf_dirty: false,
@@ -809,19 +815,26 @@ impl CpuMoe {
             }
         }
         let lane_fin: [AtomicBool; 32] = std::array::from_fn(|_| AtomicBool::new(false));
-        // T16Sched::dsplit (one-token calls): (down unit, expert) items (not with LUMA_LANE, below)
+        // T16Sched::dsplit: (down unit, expert, `dw` tile columns) items (not with LUMA_LANE, below), `dw` the most that
+        // gives every worker DITEMS of them; row_at[e]: expert e's first row (token) in a unit's slots
+        const DITEMS: usize = 6;
         let lane_dsplit = skip.is_some() && lane_dsplit_on();
-        let split = dsplit && single && skip.is_none();
+        let split = dsplit && skip.is_none();
+        let nlive = toks.iter().filter(|tk| !tk.is_empty()).count();
+        let dw = [8usize, 4, 2].into_iter().find(|w| ndn * nlive * 8 / w >= DITEMS * th).unwrap_or(1);
+        let mut rows = 0;
+        let row_at: Vec<usize> = toks.iter().map(|tk| (rows, rows += tk.len()).0).collect();
         if split {
-            if !keep || s.dslot.len() < ndn * ne {
-                s.dslot.resize(ndn * ne, [0f32; 128]);
+            if !keep || s.dslot.len() < ndn * rows {
+                s.dslot.resize(ndn * rows, Out128([0f32; 128]));
             }
-            s.dclaim.resize_with(ndn * ne, || AtomicBool::new(false));
+            s.dclaim.resize_with(ndn * ne * 8 / dw, || AtomicBool::new(false));
+            s.dparts.resize_with(ndn * ne, || AtomicU32::new(0));
             s.ddone.resize_with(ndn, || AtomicU32::new(0));
-            for c in &s.dclaim[..ndn * ne] {
+            for c in &s.dclaim[..] {
                 c.store(false, Relaxed);
             }
-            for c in &s.ddone[..ndn] {
+            for c in s.dparts.iter().chain(&s.ddone) {
                 c.store(0, Relaxed);
             }
         }
@@ -830,7 +843,7 @@ impl CpuMoe {
         // instead of 40) with zero ddone spin, summing dslot in strict 0..ne order once a unit's last expert finishes.
         if lane_dsplit {
             if !keep || s.dslot.len() < ndn * ne {
-                s.dslot.resize(ndn * ne, [0f32; 128]);
+                s.dslot.resize(ndn * ne, Out128([0f32; 128]));
             }
             let nc = ndn * ne + 2 * ndn;
             if s.dclaim.len() < nc {
@@ -859,14 +872,14 @@ impl CpuMoe {
                 c.store(0, Relaxed);
             }
         }
-        let (dclaim, ddone) = (&s.dclaim, &s.ddone);
+        let (dclaim, ddone, dparts) = (&s.dclaim, &s.ddone, &s.dparts);
         struct P<T>(*mut T);
         unsafe impl<T> Sync for P<T> {}
         unsafe impl<T> Send for P<T> {}
         let (ag, au, ad) = (P(s.ag.as_mut_ptr()), P(s.au.as_mut_ptr()), P(s.ad.as_mut_ptr()));
         let (gb, ub, hb) = (P(s.g.as_mut_ptr()), P(s.u.as_mut_ptr()), P(s.h.as_mut_ptr()));
         let outp = P(out.as_mut_ptr());
-        let dslot = P(s.dslot.as_mut_ptr());
+        let dslot = P(s.dslot.as_mut_ptr() as *mut [f32; 128]);
         let (cnt, ready, next) = (&s.cnt, &s.ready, &s.next);
         let groups = dim / 256;
         // gate / up units: 4 tile columns (64 outputs), then (T16Sched) each expert's last columns in units of `tw`, about
@@ -1171,6 +1184,25 @@ impl CpuMoe {
                     }
                 }
             };
+            // tile columns c0 .. c0 + wc of a T16-layout down, its input groups in order as they become ready, raw into `o`
+            let down_cols = |e: usize, k2d: usize, c0: usize, wc: usize, o: &mut [&mut [f32]], lap: &mut dyn FnMut(usize)| {
+                let nt = toks[e].len();
+                let a: [&Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * MAX_TOKENS + j.min(nt - 1)));
+                let mut g0 = 0;
+                while g0 < nb {
+                    while !rdy(e, g0) {
+                        std::hint::spin_loop();
+                    }
+                    let mut g1 = g0 + 1;
+                    while g1 < nb && rdy(e, g1) {
+                        g1 += 1;
+                    }
+                    lap(5);
+                    t16_gemv(ex[e].dn, ex[e].down, k2d, inter, dim, &a[..nt], c0, c0 + wc, o, g0, g1);
+                    lap(6);
+                    g0 = g1;
+                }
+            };
             // expert e's rows 128 i .. 128 i + 128 for its tokens into ys (post_block applied); `lap` times the phases
             let down_one = |e: usize, i: usize, ys: &mut [[f32; 128]; MAX_TOKENS], lap: &mut dyn FnMut(usize)| {
                 let nt = toks[e].len();
@@ -1184,63 +1216,68 @@ impl CpuMoe {
                     return;
                 };
                 let svd = ex[e].scales(2, k2d, inter, dim).1;
-                let a: [&Act; MAX_TOKENS] = std::array::from_fn(|j| &*ad.0.add(e * MAX_TOKENS + j.min(nt - 1)));
-                {
-                    let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
-                    for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
-                        *oj = &mut y[..];
-                    }
-                    let mut g0 = 0;
-                    while g0 < nb {
-                        while !rdy(e, g0) {
-                            std::hint::spin_loop();
-                        }
-                        let mut g1 = g0 + 1;
-                        while g1 < nb && rdy(e, g1) {
-                            g1 += 1;
-                        }
-                        lap(5);
-                        t16_gemv(ex[e].dn, ex[e].down, k2d, inter, dim, &a[..nt], 8 * i, 8 * i + 8, &mut o[..nt], g0, g1);
-                        lap(6);
-                        g0 = g1;
-                    }
+                let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|_| Default::default());
+                for (oj, y) in o.iter_mut().zip(ys.iter_mut()).take(nt) {
+                    *oj = &mut y[..];
                 }
+                down_cols(e, k2d, 8 * i, 8, &mut o[..nt], lap);
                 for y in ys.iter_mut().take(nt) {
                     post_block(y, svd, 128 * i);
                 }
             };
             if split {
-                // T16Sched::dsplit: (unit, expert) items, this worker's units first (their experts in `order`),
-                // then any, hot experts first, from its share of the units on; the worker completing a unit's last live
-                // expert adds the unit's outputs in `ex` order (each expert's rows as the whole-unit path adds them)
-                let nlive = toks.iter().filter(|tk| !tk.is_empty()).count() as u32;
-                let dtake = |i: usize, e: usize| !dclaim[i * ne + e].load(Relaxed) && !dclaim[i * ne + e].swap(true, Relaxed);
+                // T16Sched::dsplit: (unit, expert, part) items, this worker's units first (their experts in `order`),
+                // then any, hot experts first, from its share of the units on. The worker completing an expert's last
+                // part applies its Hadamard and svh; the one completing a unit's last live expert adds the unit's
+                // outputs in `ex` order (each expert's rows as the whole-unit path adds them)
+                let np = 8 / dw;
+                let slot = |i: usize, e: usize, j: usize| dslot.0.add(i * rows + row_at[e] + j);
+                let dtake = |k: usize| !dclaim[k].load(Relaxed) && !dclaim[k].swap(true, Relaxed);
                 let own = (0..ndn).filter(|&i| owner_dn(i, c.n) == c.id).flat_map(|i| order.iter().map(move |&e| (i, e)));
                 let rest = (0..ndn * ne).map(|k| ((k % ndn + c.id * ndn / c.n) % ndn, order[k / ndn]));
-                for (i, e) in own.chain(rest).filter(|&(i, e)| dtake(i, e)) {
-                    if toks[e].is_empty() {
-                        continue;
-                    }
-                    down_one(e, i, &mut ys, &mut lap);
-                    *dslot.0.add(i * ne + e) = ys[0];
-                    if ddone[i].fetch_add(1, AcqRel) + 1 == nlive {
-                        for (e2, tk) in toks.iter().enumerate() {
-                            if let Some(&tok) = tk.first() {
-                                for (r, v) in (*dslot.0.add(i * ne + e2)).iter().enumerate() {
-                                    *outp.0.add(tok * dim + 128 * i + r) += v;
+                for (i, e) in own.chain(rest).filter(|&(_, e)| !toks[e].is_empty()) {
+                    for p in (0..np).filter(|&p| dtake((i * ne + e) * np + p)) {
+                        let nt = toks[e].len();
+                        let k2d = crate::t16::k2(ex[e].dn);
+                        if let Some(k2d) = k2d {
+                            let mut o: [&mut [f32]; MAX_TOKENS] = std::array::from_fn(|j| {
+                                if j < nt { std::slice::from_raw_parts_mut((slot(i, e, j) as *mut f32).add(16 * dw * p), 16 * dw) } else { Default::default() }
+                            });
+                            down_cols(e, k2d, 8 * i + dw * p, dw, &mut o[..nt], &mut lap);
+                        } else if p == 0 {
+                            // (a codebook down has no columns to split: its first part is the whole unit)
+                            down_one(e, i, &mut ys, &mut lap);
+                            for (j, y) in ys.iter().enumerate().take(nt) {
+                                *slot(i, e, j) = *y;
+                            }
+                        }
+                        if dparts[i * ne + e].fetch_add(1, AcqRel) + 1 < np as u32 {
+                            continue;
+                        }
+                        if let Some(k2d) = k2d {
+                            let svd = ex[e].scales(2, k2d, inter, dim).1;
+                            for j in 0..nt {
+                                post_block(&mut *slot(i, e, j), svd, 128 * i);
+                            }
+                        }
+                        if ddone[i].fetch_add(1, AcqRel) + 1 == nlive as u32 {
+                            for (e2, tk) in toks.iter().enumerate() {
+                                for (j, &tok) in tk.iter().enumerate() {
+                                    for (r, v) in (*slot(i, e2, j)).iter().enumerate() {
+                                        *outp.0.add(tok * dim + 128 * i + r) += v;
+                                    }
                                 }
                             }
                         }
+                        lap(7);
                     }
-                    lap(7);
                 }
             } else if lane_dsplit {
                 // CPU-2 (LUMA_LANE_DSPLIT): Pass 1 takes (unit, expert) items for all non-lane experts; Pass 2 takes
                 // 64-output half-units (4 tile cols) of the lane expert `el`. Whichever worker completes a unit's last
                 // live expert sums dslot[i * ne + 0..ne] in strict `ex` order — zero ddone spin, 2x finer tail.
-                let nlive = toks.iter().filter(|tk| !tk.is_empty()).count() as u32;
                 let finish_unit = |i: usize| {
-                    if ddone[i].fetch_add(1, AcqRel) + 1 == nlive {
+                    if ddone[i].fetch_add(1, AcqRel) + 1 == nlive as u32 {
                         for (e2, tk) in toks.iter().enumerate() {
                             if let Some(&tok) = tk.first() {
                                 for (r, v) in (*dslot.0.add(i * ne + e2)).iter().enumerate() {

@@ -17,6 +17,24 @@ cargo build --release --features cuda
 To build a given release instead, check out its tag (`git checkout v1.0.1`) before building. `luma-server --version`
 prints the version and commit a binary was built from.
 
+## v1.9.5 - 2026-12-30
+
+DeepSeek V4.1 Flash runs on up to four GPUs, its draft model on every supported GPU, and EXL3 experts are fast on CPUs without AVX-512.
+
+- **Three and four GPUs** (`LUMA_GPUS`, experimental; DeepSeek only): every layer's experts are dealt over all GPUs past the first, which
+  compute them at the same time, in decode and in prefill. The first GPU still computes the whole dense half. One and two GPUs work as before.
+- **The draft model without an RTX 50** (`LUMA_DSPARK`): GPUs without FP4 tensor cores multiply on their 4-bit integer ones. The files are
+  the same, the guesses nearly so, and replies are still the ones single steps give. Tested on an RTX 3090.
+- **CPU kernels for EXL3 experts:**
+  - AVX2 with AVX-VNNI, by [@RayZhang001](https://github.com/RayZhang001) ([#1](https://github.com/joaosump/luma/pull/1)).
+  - Plain AVX2, for CPUs with neither AVX-VNNI nor AVX-512 (`LUMA_T16_ISA=avx2`), such as EPYC 7002. Both give the scalar kernel's bits.
+  - Pools of more than 16 threads split the down matrices into smaller work items (`LUMA_T16_DNSPLIT`).
+- **Containers that forbid `io_uring`:** the Engram tables are then read by helper threads. Before, the engine did not start.
+- **Changed bits on RTX 30 and 40:** the 6-bit EXL3 dense products now fuse multiply and add the same way on every GPU generation, so a
+  single step and a drafted pass give the same bits there too. RTX 50 output is unchanged.
+- Conversations kept on disk (`LUMA_KV_DISK_DIR`) by earlier versions are not reused.
+- `cpubench t16 exl3` and `cpubench t16 decode` time the EXL3 kernels; `LUMA_EVPROF` shows every GPU's experts.
+
 ## v1.9.4 - 2026-12-27
 
 DeepSeek V4.1 Flash decodes faster when it samples: the draft model knows the noise the sampler will draw with, so more of its guesses

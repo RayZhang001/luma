@@ -40,7 +40,7 @@ pub const FORMAT: u32 = 1;
 /// Raise it in any change after which the same tokens and settings give a state another value: a kernel that rounds
 /// differently, a quantization, a default. It stands for the build in `fingerprint`, so a build that computes the same
 /// states reads the files of the one before.
-const STATES: u32 = 1;
+const STATES: u32 = 2;
 pub(crate) const ALIGN: usize = 4096;
 /// the bounce buffer: I/O in 8 MiB pieces (a multiple of ALIGN)
 pub(crate) const BUF: usize = 8 << 20;

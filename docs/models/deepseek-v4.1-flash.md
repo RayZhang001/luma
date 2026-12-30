@@ -5,7 +5,7 @@
 Luma serves both releases of DeepSeek V4.1 Flash, [1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 and [1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214): one architecture, detected from the model
 file. Context up to 1,048,576 tokens, image input, and the Chat Completions, Responses and Messages APIs. It is the
-family Luma was built for: experts in up to four tiers (GPU0, an optional second GPU, a pinned RAM arena and NVMe),
+family Luma was built for: experts in up to four tiers (GPU0, up to three more GPUs, a pinned RAM arena and NVMe),
 several requests decoded together (`--slots`), and conversations parked in RAM and optionally on disk.
 
 ## Files
@@ -141,6 +141,9 @@ LUMA_DENSE_EXL3=/models/exl3-dense \
 
 - `--gpu1-gb` gives the second GPU's memory to experts. The dense half, the KV cache and the hot experts stay on
   the first GPU.
+- Three or four GPUs (experimental): `LUMA_GPUS=3` or `4` beside `--gpu1-gb`. Every GPU after the first holds that much and every
+  layer's experts are dealt over them, so all compute at once; the arena shrinks by what they hold. Keep `LUMA_PLACE_ORDER` at its default. The
+  first GPU still computes the whole dense half, so put the fastest one there.
 - `--chunk` is the prefill chunk in tokens (default 4,096); the prefill buffers grow with it.
 - The server answers `503` while it loads; `/health` returns `200` once the model is in.
 - Thinking is on by default: `"reasoning_effort"` selects the effort, `"none"` (or Anthropic's
@@ -155,7 +158,7 @@ Request fields and endpoints: [API](../api.md).
   experts. At 1M context on the reference machine: attention, shared expert, router and their caches 7.28 GB (the
   compressed KV cache and states 0.76 GB, the index keys 0.38 GB), the head 0.50 GB, prefill buffers 5.36 GB and
   19.33 GB of experts, 0.12 GB free after a prompt. Between prompts the prefill buffers can hold about 500 more
-  experts (`LUMA_LEND`). A second GPU holds experts only.
+  experts (`LUMA_LEND`). The other GPUs hold experts only.
 - **RAM.** The arena is pinned memory: plan about 128 GB of RAM for a 2 to 3 bit model. On the reference machine
   (128 GB) a 110 GB arena leaves enough for the rest; at 112 GB the server paged its own memory through swap.
 - **NVMe.** Experts in neither tier are read through the page cache, at about twice an arena expert's cost per

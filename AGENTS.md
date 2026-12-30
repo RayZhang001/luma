@@ -5,8 +5,8 @@ Instructions for coding agents and contributors working in this repository. Huma
 
 ## What Luma is
 
-Luma is an inference engine and OpenAI / Anthropic compatible API server for large mixture-of-experts models on one or
-two consumer GPUs, written in Rust and CUDA. Frequently routed experts stay in GPU memory, most of the rest in a pinned
+Luma is an inference engine and OpenAI / Anthropic compatible API server for large mixture-of-experts models on
+consumer GPUs (one, two, and up to four for DeepSeek), written in Rust and CUDA. Frequently routed experts stay in GPU memory, most of the rest in a pinned
 RAM arena computed by SIMD CPU kernels, and the least used are read from NVMe on demand. It serves DeepSeek V4.1 Flash
 and the Qwen models (Qwen3.8-Flash-Next, Qwen4-35B-A3B), detected from the model file.
 

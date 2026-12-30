@@ -36,7 +36,7 @@ through OpenAI- and Anthropic-compatible APIs with a built-in monitoring dashboa
 > between versions.
 
 - **Tiered expert offloading:** hot experts in GPU memory, most of the rest in a pinned RAM arena computed by SIMD
-  CPU kernels, the least used read from NVMe on demand; a second GPU can hold more experts.
+  CPU kernels, the least used read from NVMe on demand; up to three more GPUs can hold experts (past the second: experimental).
 - **Exact routing:** every token runs the experts the router selected; options that change this are opt-in.
 - **Long context:** up to 1,048,576 tokens for DeepSeek V4.1 Flash and 524,288 for Qwen4-35B-A3B.
 - **Many weight formats:** ggml IQ and K-quants, T16 and EXL3 trellis experts, mixed per expert and per projection,

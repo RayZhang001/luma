@@ -480,7 +480,8 @@ mod tests {
         let suh: Vec<u8> = (0..k).flat_map(|_| half::f16::from_f32((next() & 0xffff) as f32 / 32768.0 - 1.0).to_le_bytes()).collect();
         let mut base = Act::default();
         prep(&x, &suh, k, &mut base);
-        for (nt, chk_x1, chk_x2) in [(1usize, true, false), (4, false, true), (9, true, true)] {
+        // LUMA_T16_MULTI=0 runs every token through gemv, which reads x1 only
+        for (nt, chk_x1, chk_x2) in [(1usize, true, false), (4, !multi(), multi()), (9, true, multi())] {
             let mut got = Act { x4: vec![0; k / 2], x1: vec![0; k], x2: vec![0; k / 2], d: vec![0.0; k / 256], s: vec![0; k / 256] };
             for gr in 0..k / 256 {
                 prep_group_for(&x[256 * gr..], &suh, gr, &mut got, nt);
